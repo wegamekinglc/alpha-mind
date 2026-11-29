@@ -1,0 +1,4 @@
+interface:
+  display_name: "Alpha-Mind Git and PR"
+  short_description: "Package Alpha-Mind commits and pull requests"
+  default_prompt: "Use $am-git-pr to prepare the requested Alpha-Mind commit or pull request."
