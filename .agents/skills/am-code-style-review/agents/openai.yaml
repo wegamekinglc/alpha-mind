@@ -1,0 +1,4 @@
+interface:
+  display_name: "Alpha-Mind Style Review"
+  short_description: "Review Alpha-Mind code and documentation style"
+  default_prompt: "Use $am-code-style-review to review the current Alpha-Mind diff."
