@@ -28,6 +28,11 @@ Without `--output`, artifacts are written to `examples/parquet_demo/output/`. Re
 
 The synthetic data contains 254 trading days and 3,000 securities. The three-day window excludes the first two dates from subsequent training and backtesting, so the actual backtest contains 252 trading days and 756,000 holding records.
 
+The `dx` label is the log return from each decision date's close to the next
+trading day's close. The last decision uses a separately seeded synthetic
+next-day return for its label; that extra day does not add a price or feature
+row to the research panel.
+
 ## The 20 functional artifacts
 
 ```text

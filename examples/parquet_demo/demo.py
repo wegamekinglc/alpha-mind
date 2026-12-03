@@ -68,7 +68,10 @@ def create_inputs(output: Path) -> pa.Table:
     size = np.tile(np.linspace(-1.0, 1.0, n_assets), n_dates)
     returns = rng.normal(0.001, 0.015, size=(n_dates, n_assets))
     close = (10.0 + asset_index)[None, :] * np.cumprod(1.0 + returns, axis=0)
-    forward_returns = np.vstack([returns[1:], returns[-1:]])
+    # Sample the next trading day only for the final label. A separate stream
+    # leaves all existing prices and subsequent feature draws unchanged.
+    next_session_return = np.random.default_rng(20261124).normal(0.001, 0.015, size=n_assets)
+    forward_returns = np.vstack([returns[1:], next_session_return])
     benchmark = np.linspace(1.0, 2.0, n_assets)
     benchmark /= benchmark.sum()
     date_values = pc.assume_timezone(
