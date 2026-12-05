@@ -11,7 +11,7 @@ assert isBizDay("china.sse", "2026-01-05")
 dates = bizDatesList("china.sse", "2026-01-05", "2026-01-16")
 ```
 
-`bizDatesList` returns a list of `datetime.datetime` values including both endpoints. It returns an empty list when the start date is later than the end date. Inputs may be `date`, `datetime`, `YYYY-MM-DD`, `YYYY%m%d`, or `YYYY-MM-DD HH:MM:SS` strings.
+`bizDatesList` returns a list of `datetime.datetime` values for business days in the inclusive date range. It returns an empty list when the start date is later than the end date. Inputs may be `date`, `datetime`, `YYYY-MM-DD`, `YYYY%m%d`, or `YYYY-MM-DD HH:MM:SS` strings.
 
 ## Date offsets
 
@@ -56,10 +56,10 @@ monthly = makeSchedule(
 )
 ```
 
-- `Forward` advances from the adjusted start date toward the end date.
-- `Backward` works backward from the adjusted end date, then returns values in chronological order.
+- `Forward` applies `dateRule` when adjusting the start date and stepping toward the end date.
+- `Backward` uses the `Preceding` convention when adjusting the end date and stepping backward. It returns values in chronological order.
 - Frequency must be positive; the offset function itself permits negative periods.
-- The return value is a Python list of times; construct an Arrow table explicitly when tabular output is required.
+- The return value is a list of `datetime.datetime` values. For a reversed date range it is empty.
 
 ```python
 import pyarrow as pa
@@ -71,12 +71,12 @@ write_parquet(schedule, "schedule.parquet")
 
 ## Return horizons and frequency
 
-`SqlEngine.fetch_dx_return*` uses `horizon` and `offset` to calculate forward returns. `Strategy` maps rebalancing frequency to a return holding period through `map_freq(freq)`. Convert logarithmic returns to simple returns with:
+`SqlEngine.fetch_dx_return*` sums `horizon + 1` forward log returns per security or index, beginning at observation `offset + 1` after the reference row. With `horizon=0` and `offset=0`, the window contains just the next observation. `Strategy` uses `map_freq(freq)` as its horizon and sets `offset=1`. Convert logarithmic returns to simple returns with:
 
 ```python
 import numpy as np
 
-simple_return = np.exp(dx) - 1.0
+simple_return = np.expm1(dx)
 ```
 
 Calendar functions handle dates only; they do not verify that local Parquet data actually contains those dates. File-based research workflows must still join or filter the schedule against the data keys.

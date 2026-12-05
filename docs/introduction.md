@@ -66,7 +66,7 @@ Note that:
 
 1. Output columns are sorted by name, independently of dictionary declaration order.
 2. An incomplete window produces `null`, not zero.
-3. `Transformer` returns only expression columns. When `trade_date`, `code`, or labels are needed, reattach them from input sorted by `trade_date` and `code`.
+3. `Transformer` returns only expression columns. Reattach `trade_date`, `code`, or labels from [the same cleaned and sorted input](factor-expressions.md#input-ordering-and-output-keys).
 4. Cross-sectional calculations are grouped by `trade_date`; multiple dates are never combined into one cross-section.
 
 ## Running the same workflow from Parquet

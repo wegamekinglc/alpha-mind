@@ -8,11 +8,11 @@ Module: `alphamind.data.arrow`
 
 | API | Purpose |
 | --- | --- |
-| `as_arrow(data, schema=None)` | Normalize a Table, RecordBatch, or RecordBatchReader to an Arrow table |
+| `as_arrow(data, schema=None)` | Normalize a Table, RecordBatch, RecordBatchReader, or object exposing `to_pyarrow()` to an Arrow table |
 | `as_arrow_array(values)` | Normalize an Arrow array, chunked column, or external sequence to a contiguous Arrow array |
 | `last_index_in(values, value_set)` / `align_values(...)` | Find or align code columns by last occurrence, with optional default weights for missing values |
 | `read_table(path, file_format=None, columns=None, filters=None, **options)` | Read by extension or explicit format |
-| `write_table(table, path, file_format=None, **options)` | Write Parquet, IPC, Feather, or CSV |
+| `write_table(table, path, file_format=None, **options)` | Write Parquet, IPC, Feather, or CSV and return the destination `Path` |
 | `read_parquet(path, **options)` / `write_parquet(...)` | Parquet-specific entry points |
 | `read_sql(query, connection, parameters=None)` | Read Arrow through ConnectorX |
 | `from_numpy(values, names)` | Convert a numerical matrix to Arrow |
@@ -114,13 +114,11 @@ See [Executors](execution.md) for details.
 
 ## Models
 
-Modules: `alphamind.model` and `alphamind.model.composer`
-
-- Models: `ConstLinearModel`, `LinearRegression`, `LassoRegression`, `LogisticRegression`, `NvSVRModel`.
-- Tree models: `RandomForestRegressor`, `RandomForestClassifier`, `XGBRegressor`, `XGBClassifier`, `XGBTrainer`.
-- Persistence: each model's `save` / `load`, plus the generic `load_model`.
-- Training and prediction: `train_model`, `predict_by_model`, `Composer`, `DataMeta`.
-- Data preparation: `prepare_data`, `batch_processing`, `fetch_data_package`, `fetch_train_phase`, `fetch_predict_phase`.
+| Module | API |
+| --- | --- |
+| `alphamind.model` | `ConstLinearModel`, `LinearRegression`, `LassoRegression`, `LogisticRegression`, `NvSVRModel`, `RandomForestRegressor`, `RandomForestClassifier`, `XGBRegressor`, `XGBClassifier`, `XGBTrainer`, `load_model` |
+| `alphamind.model.composer` | `train_model`, `predict_by_model`, `Composer`, `DataMeta` |
+| `alphamind.model.data_preparing` | `prepare_data`, `batch_processing`, `fetch_data_package`, `fetch_train_phase`, `fetch_predict_phase` |
 
 The common model interface is `fit(x, y)`, `predict(x)`, `score(x, y)`, and `ic(x, y)`. See [Machine learning](machine-learning.md) for details.
 

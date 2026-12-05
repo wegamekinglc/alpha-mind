@@ -9,6 +9,8 @@ import numpy as np
 from alphamind.portfolio.percentbuilder import percent_build
 from alphamind.portfolio.rankbuilder import rank_build
 
+n_assets = 25
+er = np.linspace(-0.02, 0.02, n_assets)
 selected = rank_build(er, use_rank=20).flatten()
 weights = selected / selected.sum()
 
@@ -16,7 +18,7 @@ selected_by_percent = percent_build(er, percent=0.1).flatten()
 weights_by_percent = selected_by_percent / selected_by_percent.sum()
 ```
 
-These functions return 0/1 indicator matrices and do not normalize automatically. `groups` performs selection independently within each group, and `masks` can exclude assets. Percentage portfolios calculate the count as `int(percent * n)`, which may be zero for small samples, so check before normalizing.
+These functions return NumPy arrays of 0/1 indicators with the shape of `er`. Normalize the selected indicators to produce weights. With `groups`, selection runs independently within each group. For finite signals, a false entry in `masks` sends that asset to the end of the ranking. To keep those assets out of the portfolio, ensure the selection count fits the eligible assets in each group. Percentage portfolios use `int(percent * n)` for each selection, which may be zero for small samples.
 
 ## Long-short portfolios
 
@@ -26,45 +28,60 @@ from alphamind.portfolio.longshortbulder import long_short_builder
 weights = long_short_builder(er, leverage=1.0).flatten()
 ```
 
-Output is scaled so the sum of absolute weights equals `leverage`. Long-short neutrality is not applied by default; positive and negative signals determine direction. Neutralize the signal first or add optimization constraints when risk neutrality is required.
+For nonzero signals, the builder scales each column's gross exposure to `leverage`. Positive and negative signals determine direction. Center the signal or add optimization constraints if your portfolio requires net or risk neutrality.
 
 ## Linear programming and turnover constraints
 
 ```python
 from alphamind.portfolio.linearbuilder import linear_builder
 
+size = np.linspace(-1.0, 1.0, n_assets)
+lower = np.zeros(n_assets)
+upper = np.full(n_assets, 0.05)
+risk_exposure = np.column_stack([np.ones(n_assets), size])
+risk_target = (np.array([1.0, -0.1]), np.array([1.0, 0.1]))
 status, objective, weights = linear_builder(
     er,
-    lbound=np.zeros(n_assets),
-    ubound=np.full(n_assets, 0.05),
-    risk_constraints=np.column_stack([np.ones(n_assets), size]),
-    risk_target=(np.array([1.0, -0.1]), np.array([1.0, 0.1])),
+    lbound=lower,
+    ubound=upper,
+    risk_constraints=risk_exposure,
+    risk_target=risk_target,
 )
 ```
 
-The objective maximizes `er @ weights`; internally, `-er` is passed to the minimizing solver. `risk_constraints` has shape `(n_assets, n_constraints)`, and the lower and upper targets define the range of every linear exposure.
+The builder maximizes `er @ weights` and returns the solver's minimization objective `-er @ weights`. `risk_constraints` has shape `(n_assets, n_constraints)`, and the lower and upper targets define the range of every linear exposure.
 
 Limit L1 turnover relative to current holdings with:
 
 ```python
+current_weights = np.full(n_assets, 1.0 / n_assets)
 status, objective, weights = linear_builder(
     er,
     lower,
     upper,
-    risk_constraints,
+    risk_exposure,
     risk_target,
     turn_over_target=0.2,
     current_position=current_weights,
 )
 ```
 
-The constraint is `sum(abs(weights - current_weights)) <= 0.2`, not a one-sided convention that divides traded value by two. The `method` parameter is retained only for old-API compatibility.
+The constraint uses full L1 turnover, `sum(abs(weights - current_weights)) <= 0.2`. Provide both current holdings and a positive `turn_over_target` to activate the limit. With a zero or omitted limit, or without current holdings, the builder solves without this constraint. `method` is accepted for compatibility.
 
 ## Mean-variance optimization
 
 ```python
-from alphamind.portfolio.meanvariancebuilder import mean_variance_builder
+import pyarrow as pa
 
+from alphamind.portfolio.meanvariancebuilder import mean_variance_builder
+from alphamind.portfolio.riskmodel import FullRiskModel
+
+codes = [f"A{i:02d}" for i in range(n_assets)]
+covariance = np.eye(n_assets) * 0.04
+covariance_table = pa.table({"code": codes, **dict(zip(codes, covariance.T))})
+risk_profile = FullRiskModel(covariance_table).get_risk_profile(codes)
+benchmark = current_weights
+size_target = benchmark @ size
 status, objective, weights = mean_variance_builder(
     er,
     risk_model=risk_profile,
@@ -79,7 +96,7 @@ status, objective, weights = mean_variance_builder(
 
 The solver variable is active weight `weights - benchmark`, and the benchmark is added back to the returned value. `lbound` and `ubound` are total-holding bounds, while `risk_target` defines total-portfolio exposure targets. Larger `lam` values strengthen risk penalties relative to the return objective.
 
-`risk_profile` can come from `FullRiskModel` or `FactorRiskModel`. See `optimize_latest` in the demo for a complete example.
+See [Risk models](risk-models.md) for the profile format and [`optimize_latest` in the Parquet demo](../examples/parquet_demo/demo.py) for the factor risk path.
 
 ## Target volatility
 
@@ -103,7 +120,6 @@ The target-volatility constraint applies to active weight `weights - benchmark`,
 ## Box and linear constraints
 
 ```python
-import pyarrow as pa
 from alphamind.portfolio.constraints import (
     BoundaryType,
     LinearConstraints,
@@ -139,6 +155,7 @@ The constructor builds and solves the model once. Call `solve(...)` on the same 
 ```python
 from alphamind.portfolio.optimizers import L1LPOptimizer
 
+cons_matrix = np.column_stack((risk_exposure.T, *risk_target))
 optimizer = L1LPOptimizer(
     objective=-er,
     cons_matrix=cons_matrix,
@@ -147,22 +164,24 @@ optimizer = L1LPOptimizer(
     lbound=lower,
     ubound=upper,
 )
+assert optimizer.status() in {"optimal", "optimal_inaccurate"}
 weights = optimizer.x_value()
 
+next_cons_matrix = cons_matrix.copy()
+next_cons_matrix[1, -1] = 0.05
 optimizer.solve(
-    objective=-next_er,
+    objective=er,
     cons_matrix=next_cons_matrix,
-    current_pos=next_current_weights,
+    current_pos=weights,
     target_turn_over=0.2,
-    lbound=next_lower,
-    ubound=next_upper,
 )
+assert optimizer.status() in {"optimal", "optimal_inaccurate"}
 next_weights = optimizer.x_value()
 ```
 
 Expected returns, asset bounds, and linear-constraint targets are DPP parameters. L1 models additionally parameterize current positions and turnover; quadratic models parameterize `penalty`; target-volatility models parameterize `target_vol` through an internal variance limit. Every solve returns the optimizer instance and increments `solve_count`.
 
-The model structure is fixed: asset count, constraint exposures, and the covariance or factor-risk arrays cannot change on a cached instance. Constraint targets in the final two `cons_matrix` columns may change, but exposure coefficients must remain identical. Construct a new optimizer when the structure or risk model changes. Setting `use_dpp=False` disables the compliance check for advanced use, but does not make arbitrary parameter expressions DPP-compliant.
+The model structure is fixed at construction, including asset count, which bounds are present, constraint exposures, and covariance or factor-risk arrays. The values in the final two `cons_matrix` columns can change between solves. Construct a new optimizer to change the structure or risk model. Setting `use_dpp=False` disables the constructor's compliance check.
 
 When passing `cons_matrix` directly, each row has the format `[exposure coefficients..., lower bound, upper bound]`, for `n_assets + 2` columns.
 
@@ -173,14 +192,16 @@ The high-level `linear_builder`, `mean_variance_builder`, and `target_vol_builde
 ```python
 from alphamind.portfolio.evolver import evolve_positions
 
-next_weights = evolve_positions(weights, dx_return)
+dx_return = np.log1p(np.linspace(-0.01, 0.01, n_assets))
+drifted_weights = evolve_positions(next_weights, dx_return)
 ```
 
 `dx_return` is a logarithmic return. The function first adjusts weights for price changes, then preserves the total absolute leverage from before the adjustment.
 
 ## Feasibility and status
 
-- Accepted statuses are `optimal` and `optimal_inaccurate`; the latter still requires checking constraint residuals.
+- The one-shot builders return `(status, objective, weights)` for `optimal` and `optimal_inaccurate`, and raise `PortfolioBuilderException` for other solve statuses. Check constraint residuals before using an inaccurate solution.
+- Low-level optimizers expose the solver status through `status()`. For statuses other than `optimal` and `optimal_inaccurate`, `x_value()` returns `None` and `feval()` returns infinity for `infeasible` or NaN otherwise.
 - When total weight is 1, the sum of asset upper bounds must be at least 1.
 - Too many fixed exposure targets, a benchmark outside its bounds, or an excessively tight turnover limit can make the problem infeasible.
 - Do not check only the weight sum; also check bounds, exposures, turnover, and finite values.

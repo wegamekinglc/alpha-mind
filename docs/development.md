@@ -6,7 +6,7 @@
 uv sync --frozen --group dev
 ```
 
-The project uses a `src/alphamind` layout, Hatchling builds, and a uv lockfile, with Python 3.9+ support. The code targets Python 3.9, while the public implementation uses approaches such as `from __future__ import annotations` to retain modern type-annotation syntax without breaking Python 3.9 runtime compatibility.
+The project uses a `src/alphamind` layout, Hatchling builds, and a uv lockfile. The minimum supported version is Python 3.9, and CI covers Python 3.9–3.14.
 
 ## Ruff
 
@@ -70,7 +70,8 @@ Real-service tests are skipped when URI variables are unset; SQLite file-databas
 
 1. **Quality**: Ruff lint and format checks on Python 3.13.
 2. **Test**: a Python 3.9–3.14 matrix with MySQL and PostgreSQL services; Python 3.13 generates the branch-coverage report.
-3. **Package**: builds the wheel and source distribution, installs the wheel in an isolated environment, and checks imports and both CLIs.
+3. **Notebooks**: executes all notebooks on Python 3.13 with a Jupyter kernel.
+4. **Package**: builds the wheel and source distribution, installs the wheel in an isolated environment, and checks imports and both CLIs.
 
 Pushes to master and pull requests trigger the workflow. Concurrency groups cancel obsolete runs on the same branch or pull request.
 
@@ -80,7 +81,7 @@ All 27 notebooks use deterministic local data and the current Arrow API. Install
 
 ```bash
 uv sync --frozen --group dev --extra notebooks
-uv run python scripts/execute_notebooks.py
+uv run --frozen --extra notebooks python scripts/execute_notebooks.py
 ```
 
 The CI Notebooks job executes every code cell on Python 3.13 using a real Jupyter kernel. When changing a public API, update the notebooks and run this command.
@@ -89,8 +90,8 @@ The CI Notebooks job executes every code cell on Python 3.13 using a real Jupyte
 
 ```bash
 uv build
-uv venv .package-venv
-uv pip install --python .package-venv/bin/python dist/*.whl
+UV_PROJECT_ENVIRONMENT=.package-venv uv sync --frozen --no-group dev
+uv pip install --python .package-venv/bin/python --no-deps --force-reinstall dist/*.whl
 .package-venv/bin/python -c "import alphamind; import alphamind.api"
 .package-venv/bin/alphamind --help
 .package-venv/bin/alphamind-benchmarks --help

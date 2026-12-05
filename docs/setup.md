@@ -11,7 +11,7 @@ Core dependencies installed by uv include PyArrow, ConnectorX, calc-flow-python,
 ## Clone and install
 
 ```bash
-git clone https://github.com/alpha-miner/alpha-mind.git
+git clone https://github.com/wegamekinglc/alpha-mind.git
 cd alpha-mind
 uv sync --frozen --group dev
 ```
@@ -42,7 +42,7 @@ Output defaults to `examples/parquet_demo/output/`. A separate temporary directo
 uv run python examples/parquet_demo/demo.py --output /tmp/alpha-mind-parquet-demo
 ```
 
-On success, the command prints `Created 20 Parquet artifacts` and the result manifest. The example uses a fixed random seed, so its inputs and principal outputs are reproducible; small floating-point differences between solvers are normal.
+In a fresh output directory, the command prints `Created 20 Parquet artifacts` and the result manifest. The example uses fixed random seeds, so its inputs and principal outputs are reproducible. Small floating-point differences between solvers are normal.
 
 ## Features covered by the demo
 
@@ -63,7 +63,7 @@ A database query is not a prerequisite for the local demo. See the [database doc
 
 ## Input data
 
-The demo constructs a research panel with 254 trading days and 3,000 securities, for 762,000 rows. After the three-day window is formed, 252 backtesting days and 756,000 valid factor rows remain; each ranked portfolio selects 500 securities. When substituting real data, prepare at least the following Arrow columns:
+The demo constructs a research panel with 254 trading days and 3,000 securities, for 762,000 rows. After the three-day window is formed, 252 backtesting days and 756,000 valid factor rows remain. Each ranked portfolio selects 500 securities. To [reuse the demo stages with your own data](../examples/parquet_demo/README.md#using-your-own-parquet-data), prepare the following Arrow columns:
 
 | Column | Recommended type | Meaning |
 | --- | --- | --- |

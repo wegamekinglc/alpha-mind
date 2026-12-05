@@ -6,11 +6,20 @@ Factor analysis includes multi-factor preprocessing and composition, quantile re
 
 ```python
 import numpy as np
-from alphamind.analysis.quantileanalysis import quantile_analysis
-from alphamind.data.arrow import to_numpy
+import pyarrow as pa
 
+from alphamind.analysis.quantileanalysis import quantile_analysis
+from alphamind.data.arrow import column_values
+
+latest = pa.table(
+    {
+        "momentum": [0.1, 0.4, 0.2, 0.3, 0.0, -0.2],
+        "value": [0.3, 0.1, -0.1, 0.0, 0.2, 0.4],
+        "dx": [0.01, 0.02, -0.01, 0.015, -0.005, 0.0],
+    }
+)
 factors = latest.select(["momentum", "value"])
-returns = to_numpy(latest, ["dx"], dtype=float)
+returns = column_values(latest, "dx")
 group_returns = quantile_analysis(
     factors,
     factor_weights=np.array([0.6, 0.4]),
@@ -20,7 +29,7 @@ group_returns = quantile_analysis(
 )
 ```
 
-The default workflow applies `winsorize_normal` and `standardize`, optionally neutralizes risk, applies `standardize` again, and finally multiplies by `factor_weights` to obtain a single `er`. The return value is a NumPy array of length `n_bins`, ordered from low to high factor values.
+The default workflow applies `winsorize_normal` and `standardize`, optionally neutralizes risk, applies `standardize` again, and multiplies by `factor_weights` to obtain a composite signal `er`. Supply returns in factor row order and weights in factor column order. With one return per asset and enough assets to fill every bucket, the result is a NumPy array of length `n_bins`, ordered from low to high signal values.
 
 Disable the default processing or override the workflow with:
 
@@ -35,12 +44,11 @@ group_returns = quantile_analysis(
 )
 ```
 
-This is appropriate for factors that have already been processed. `er_quantile_analysis(er, n_bins, dx_return, de_trend=False)` directly analyzes existing expected returns; `de_trend=True` adjusts the overall trend in quantile returns.
+This is appropriate for factors that have already been processed. Use `er_quantile_analysis(er, n_bins, dx_return, de_trend=False)` when you already have the signal. With `de_trend=True`, each bucket's result is its mean return minus the mean of the other buckets. Use at least two buckets in this mode.
 
 Results are still saved with Arrow:
 
 ```python
-import pyarrow as pa
 from alphamind.data import write_parquet
 
 result = pa.table({"quantile": np.arange(1, 6), "return": group_returns})
@@ -52,15 +60,18 @@ write_parquet(result, "quantile_returns.parquet")
 `factor_analysis` calls `er_portfolio_analysis` after factor composition and returns a target-holdings table and an optional settlement table:
 
 ```python
+from alphamind.analysis.factoranalysis import factor_analysis
+
+industry = np.array(["Bank", "Auto", "Bank", "Auto", "Health", "Health"])
+benchmark = np.full(latest.num_rows, 1.0 / latest.num_rows)
 weights, analysis = factor_analysis(
     factors,
     factor_weights=np.array([0.6, 0.4]),
     industry=industry,
     d1returns=returns,
     benchmark=benchmark,
-    risk_exp=risk_exposure,
-    constraints=constraints,
-    method="risk_neutral",
+    method="rank",
+    use_rank=2,
 )
 ```
 
@@ -69,18 +80,19 @@ The holdings table contains `weight`, `industry`, and `er`. With `detail_analysi
 | Method | Construction | Additional requirements |
 | --- | --- | --- |
 | `risk_neutral` | Linear programming; default | `benchmark` and constraints; turnover parameters are optional |
-| `rank` | Select the top N | `use_rank` |
-| `ls` / `long_short` | Standardized long-short weights | None |
-| `mv` / `mean_variance` | Mean-variance optimization | `risk_model`, optional `lam` |
-| `tv` / `target_vol` | Target volatility | `risk_model`, optional `target_vol` |
+| `rank` | Select the top N | `use_rank` and `benchmark` (sets gross weight for this long-only method) |
+| `ls` / `long_short` | Long-short weights scaled to unit gross exposure | None |
+| `mv` / `mean_variance` | Mean-variance optimization | `benchmark`, constraints, `risk_model`, optional `lam` |
+| `tv` / `target_vol` | Target volatility | `benchmark`, constraints, `risk_model`, optional `target_vol` |
 
-When `is_tradable` is a mask of non-tradable assets, their target upper bounds are restricted. Linear methods support `lbound`, `ubound`, `turn_over_target`, and `current_position`. Construction failures report a solver-status error or portfolio exception; infeasible results must never be used silently.
+In the constrained methods, a false entry in `is_tradable` restricts the asset's upper bound to its lower bound. These methods also accept `lbound` and `ubound`. `risk_neutral` accepts `turn_over_target` and `current_position`. Construction failures can raise `PortfolioBuilderException` with the solver status. The mean-variance analysis wrapper additionally rejects `optimal_inaccurate` with a `ValueError`.
 
 ## Portfolio analysis with existing expected returns
 
 ```python
 from alphamind.analysis.factoranalysis import er_portfolio_analysis
 
+er = column_values(weights, "er")
 weights, analysis = er_portfolio_analysis(
     er,
     industry=industry,

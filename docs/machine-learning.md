@@ -19,8 +19,11 @@ At model construction, `features` may be a list of column names or a dictionary 
 ## Fixed-weight model
 
 ```python
+import pyarrow as pa
+
 from alphamind.model import ConstLinearModel
 
+feature_table = pa.table({"momentum": [0.1, 0.3], "value": [0.2, 0.1]})
 model = ConstLinearModel(
     features=["momentum", "value"],
     weights={"momentum": 0.6, "value": 0.4},
@@ -54,11 +57,14 @@ ic = model.ic(x_train, y_train)
 `train_model` and `predict_by_model` process Arrow data directly:
 
 ```python
-from alphamind.model.composer import Composer, DataMeta, predict_by_model, train_model
+from alphamind.model.composer import Composer, predict_by_model, train_model
 
+x_test = pa.table({"code": ["A", "B"], "momentum": [0.4, 0.2], "value": [0.2, 0.3]})
+y_test = np.array([0.025, 0.016])
+template = LinearRegression(features=["momentum", "value"], fit_intercept=True)
 model, x_used, y_used = train_model(
     "2026-01-16",
-    LinearRegression(features=["momentum", "value"]),
+    template,
     x_values=x_train,
     y_values=y_train,
 )
@@ -66,7 +72,7 @@ predictions, features = predict_by_model(
     "2026-01-16",
     model,
     x_values=x_test,
-    codes=codes,
+    codes=x_test["code"],
 )
 ```
 
@@ -75,14 +81,16 @@ predictions, features = predict_by_model(
 `Composer` additionally stores multiple models by date:
 
 ```python
-composer = Composer(alpha_model=template, data_meta=data_meta)
-composer.train("2026-01-16", x=x_train, y=y_train)
+composer = Composer(alpha_model=template, data_meta=None)
+composer.train("2026-01-15", x=x_train, y=y_train)
 predictions, features = composer.predict("2026-01-16", x=x_test)
 score, x_used, y_used = composer.score("2026-01-16", x=x_test, y=y_test)
 ic, x_used, y_used = composer.ic("2026-01-16", x=x_test, y=y_test)
 ```
 
-When `x` is not passed explicitly, `DataMeta` reads training and prediction data through the SQL engine. Its parameters include rebalancing frequency, universe, number of training batches, risk-neutralization columns, risk model, preprocessing, warm-up window, and data-source URI.
+Train at least one model dated strictly before the evaluation date. Check that this condition holds for every date in a historical evaluation. With explicit features, `Composer.predict` uses the input `code` column if present and otherwise uses zero-based row numbers.
+
+Supply a `DataMeta` instance for SQL-backed calls that fetch their own inputs. Its parameters include rebalancing frequency, universe, number of training batches, risk-neutralization columns, risk model, preprocessing, warm-up window, and data-source URI.
 
 ## Data-preparation interfaces
 
@@ -119,5 +127,5 @@ A warning is logged when the current environment's library version is older than
 - Align training labels and features by key and order.
 - Keep future data out of preprocessing, risk neutralization, and training windows.
 - Classification labels should be categories; regression labels should be one-dimensional numerical arrays.
-- Attach `trade_date` and `code` when saving predictions rather than storing unlabeled arrays alone.
+- Attach `trade_date` and `code` when saving predictions.
 - Evaluate models with IC, quantile returns, and portfolio results together rather than relying only on fit scores.

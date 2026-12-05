@@ -11,7 +11,7 @@ uv sync --frozen --group dev
 uv run python examples/parquet_demo/demo.py --output /tmp/alpha-mind-parquet-demo
 ```
 
-Without `--output`, artifacts are written to `examples/parquet_demo/output/`. Repeated runs overwrite artifacts with the same names but do not delete other files in the directory.
+Without `--output`, artifacts are written to `examples/parquet_demo/output/`. Repeated runs overwrite artifacts with the same names and retain other files. Use a fresh directory for the 20-artifact check below because the manifest includes every Parquet file under the output directory except `manifest.parquet`.
 
 ## Workflow and code entry points
 
@@ -86,13 +86,12 @@ assert attribution.num_rows == 1
 
 ## Using your own Parquet data
 
-You can start by replacing `input/research.parquet`, preserving column names and row alignment, or reuse only the individual stage functions:
+The full demo command regenerates all inputs. To use your own panel, write the input files and call the downstream stage functions from your own driver.
 
-1. Write real data into the same input directory with `write_parquet`.
-2. Change the expressions in `FEATURES` and `calculate_features`.
-3. Select the risk columns to neutralize in `process_features`.
-4. Replace the risk factors, benchmark, and bounds in `optimize_latest`.
-5. Keep `code` ordering consistent across all input tables and process each date's cross-section independently.
+1. Write the panel to `input/research.parquet` with `write_parquet`. Use the [input schema](../../docs/setup.md#input-data), with one row per `(trade_date, code)` and rows sorted by date and code. Supply a forward return for every row you intend to settle.
+2. Adapt the expression dictionary in `calculate_features` and keep `FEATURES` aligned with the resulting signal names. Process each date's cross-section independently in `process_features`.
+3. Before calling `optimize_latest`, supply the matching exposure, covariance, and specific-risk files. Align expected returns, benchmark weights, bounds, and risks by code.
+4. Adjust the backtest's selection count and its handling of changing universes. The demo uses the same securities in the same order every day and multiplies executed weights and returns row by row.
 
 Real research also requires handling missing values, trading suspensions, listings and delistings, transaction costs, risk time horizons, and out-of-sample validation. This example demonstrates the API and data flow; it is not investment advice or a promise of returns.
 

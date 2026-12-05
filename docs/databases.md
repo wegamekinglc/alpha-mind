@@ -1,6 +1,6 @@
 # MySQL, PostgreSQL, and the ORM
 
-The database layer converts SQL queries to Arrow: ConnectorX handles reads, while SQLAlchemy handles models, DDL, query compilation, and writes. Every `SqlEngine` query returns a `pyarrow.Table`.
+ConnectorX handles reads, while SQLAlchemy handles models, DDL, query compilation, and writes. Tabular results use `pyarrow.Table`. Some methods return a Python list, tuple, or dictionary as described below.
 
 ## Selecting a backend
 
@@ -15,7 +15,7 @@ mysql = MySQLEngine(mysql_url, factor_tables=["factor_momentum"])
 postgres = PostgresEngine(postgres_url, factor_tables=["factor_momentum"])
 ```
 
-`alphamind.data.engines.sqlengine.SqlEngine` is a compatibility entry point for the default MySQL engine. Import from the backend-specific module when the backend should be explicit. Engines support context management and release their connection pools on exit:
+`alphamind.data.engines.sqlengine.SqlEngine` defaults to PostgreSQL. Set `DB_VENDOR=mysql` before starting Python to select MySQL for that import. The backend-specific imports select the backend directly. Engines support context management and release their connection pools on exit:
 
 ```python
 with PostgresEngine(postgres_url) as engine:
@@ -56,11 +56,11 @@ repository = ArrowSQLRepository(db_url=postgres_url)
 repository.create_all(Base)
 ```
 
-The CLI also provides an initialization command. `DB_VENDOR=mysql` selects the MySQL models; otherwise, PostgreSQL models are selected:
+The CLI also provides an initialization command. Set `DB_VENDOR` for the schema you want to initialize. The CLI uses PostgreSQL models when the variable is unset.
 
 ```bash
 DB_VENDOR=mysql uv run alphamind initdb --url "$ALPHAMIND_MYSQL_URI"
-uv run alphamind initdb --url "$ALPHAMIND_POSTGRES_URI"
+DB_VENDOR=postgres uv run alphamind initdb --url "$ALPHAMIND_POSTGRES_URI"
 ```
 
 Run initialization only against an empty target database. Review the DDL and migration strategy before using an existing production database.
@@ -124,12 +124,12 @@ Common queries:
 | `fetch_factor_range_forward` | Next-period factor values in the `dx` column |
 | `fetch_dx_return*` | Forward logarithmic returns for securities or indices |
 | `fetch_industry*` / `fetch_industry_matrix*` | Industry classifications / industry dummy variables |
-| `fetch_risk_model*` | Covariance, exposures, and optionally `FactorRiskModel` |
+| `fetch_risk_model*` | Tuple with covariance and exposures, optionally preceded by a risk model or a date-to-model mapping |
 | `fetch_benchmark*` | Benchmark constituent weights |
 | `fetch_trade_status*` | Tradability status |
-| `fetch_data` / `fetch_data_range` | Research data package |
+| `fetch_data` / `fetch_data_range` | Dictionary of Arrow tables for a research data package |
 
-Range interfaces accept `start_date` + `end_date` or explicit `dates`. Returns are emitted only for complete window samples, so future returns are normally unavailable at the end of a range.
+Range interfaces accept `start_date` and `end_date`, or explicit `dates`. Pass explicit dates in chronological order when fetching returns. The return queries extend the market-data read past the last requested date to fill the forward window. A row is returned only when every required observation is available. See [Return horizons and frequency](calendar.md#return-horizons-and-frequency).
 
 ## Risk models and data packages
 
@@ -149,7 +149,7 @@ package = engine.fetch_data(
 )
 ```
 
-`risk_model` may be `day`, `short`, or `long`. `model_type="factor"` returns a `FactorRiskModel` ready for portfolio optimization together with the raw Arrow covariance and exposure tables.
+`risk_model` may be `day`, `short`, or `long`. For a single date, `model_type="factor"` returns `(model, covariance, exposure)`. The `FactorRiskModel` uses decimal variances. The two Arrow tables contain the database values.
 
 ## Integration tests
 

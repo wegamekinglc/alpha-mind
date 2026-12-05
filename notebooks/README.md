@@ -6,7 +6,7 @@ Every notebook uses the current Arrow, calc-flow, dal-python, and cvxpy APIs wit
 
 ```bash
 uv sync --frozen --group dev --extra notebooks
-uv run python scripts/execute_notebooks.py
+uv run --frozen --extra notebooks python scripts/execute_notebooks.py
 ```
 
 The runner executes every code cell in a real Jupyter Python kernel, one notebook at a time. Any failing cell makes the command return a nonzero status. Results are not written back to the notebooks, so the repository examples contain no historical outputs. Direct calc-flow SQL examples use the native `await cf.compute_async(...)` API. Cells containing synchronous `Transformer` calls use top-level `await asyncio.to_thread(...)` to remain compatible with Jupyter's existing event loop.
@@ -14,7 +14,7 @@ The runner executes every code cell in a real Jupyter Python kernel, one noteboo
 For interactive reading:
 
 ```bash
-uv run jupyter lab notebooks
+uv run --frozen --extra notebooks jupyter lab notebooks
 ```
 
 ## Quick Start
@@ -53,4 +53,4 @@ uv run jupyter lab notebooks
 - [Example 12 - Machine Learning Model Prediction](<Example 12 - Machine Learning Model Prediction.ipynb>)
 - [Example 13 - Evaluation within Industry Groups](<Example 13 - Evaluation within Industry Groups.ipynb>)
 
-Historical numbering is retained so existing links remain easy to locate. The original Markdown explanations, code comments, and complete instructional steps are preserved in English, while the calculations use the current backends.
+Historical numbering and filenames are retained so existing links continue to resolve.
