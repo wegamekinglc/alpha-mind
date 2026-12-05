@@ -57,9 +57,24 @@ jobs:
           --health-interval=10s
           --health-timeout=5s
           --health-retries=10
+      clickhouse:
+        image: clickhouse/clickhouse-server:25.8
+        env:
+          CLICKHOUSE_USER: alpha
+          CLICKHOUSE_PASSWORD: alpha
+          CLICKHOUSE_DB: alpha
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+        ports:
+          - 8123:8123
+        options: >-
+          --health-cmd="clickhouse-client --user alpha --password alpha --query 'SELECT 1'"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
     env:
       ALPHAMIND_MYSQL_URI: mysql+pymysql://root:root@127.0.0.1:3306/alpha
       ALPHAMIND_POSTGRES_URI: postgresql+psycopg2://alpha:alpha@127.0.0.1:5432/alpha
+      ALPHAMIND_CLICKHOUSE_URI: http://alpha:alpha@127.0.0.1:8123/alpha
     strategy:
       fail-fast: false
       matrix:
@@ -70,18 +85,18 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
-      - run: uv sync --frozen --group dev
+      - run: uv sync --frozen --group dev --extra clickhouse
       - name: Test with branch coverage
         if: matrix.python-version == '3.13'
         run: >-
-          uv run pytest
+          uv run --frozen --extra clickhouse pytest
           --cov=alphamind
           --cov-report=term-missing
           --cov-report=xml
           --cov-report=html
       - name: Test
         if: matrix.python-version != '3.13'
-        run: uv run pytest
+        run: uv run --frozen --extra clickhouse pytest
       - name: Publish coverage summary
         if: matrix.python-version == '3.13'
         run: |

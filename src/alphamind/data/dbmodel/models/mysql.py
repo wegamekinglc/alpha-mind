@@ -7,8 +7,18 @@ Created on 2020-10-11
 from sqlalchemy import FLOAT, INT, BigInteger, Column, Date, DateTime, Index, String, Text, text
 from sqlalchemy.orm import declarative_base
 
+from alphamind.data.dbmodel.models.intraday import IntradayBarColumns, IntradayTargetColumns
+
 Base = declarative_base()
 metadata = Base.metadata
+
+
+class IntradayBar(IntradayBarColumns, Base):
+    pass
+
+
+class IntradayTarget(IntradayTargetColumns, Base):
+    pass
 
 
 class _StkDailyPricePro(Base):

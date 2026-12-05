@@ -4,6 +4,10 @@ The database-backed `Strategy` connects data loading, period-by-period model
 training, portfolio construction, and execution. If you have Parquet files of
 scores and forward returns, start with [Ranked backtesting with Parquet](parquet-backtesting.md).
 
+Use `run_intraday_backtest` to replay timestamped bars and target weights from
+Arrow or Parquet, or `run_sql_intraday_backtest` to replay data stored in MySQL,
+PostgreSQL, or ClickHouse. See [Intraday bar backtesting](#intraday-bar-backtesting).
+
 ## Database strategy
 
 For this MySQL example, set `DB_VENDOR=mysql` and `ALPHAMIND_MYSQL_URI` before starting Python. The database must contain the research tables and history used by the selected universe and model.
@@ -205,9 +209,122 @@ write_parquet(returns, "backtest_returns.parquet")
 write_parquet(positions, "backtest_positions.parquet")
 ```
 
+## Intraday bar backtesting
+
+`run_intraday_backtest(bars, targets, *, transaction_cost_bps=0.0)` accepts Arrow tables, record batches, or batch readers. It returns `(performance, positions)` as Arrow tables.
+
+| Input | Required columns |
+| --- | --- |
+| `bars` | `timestamp` is a timezone-aware Arrow timestamp labeling the end of the bar. `code` is a string. `open` and `close` are finite positive prices. |
+| `targets` | `timestamp` is a timezone-aware Arrow timestamp labeling the bar at whose close the target becomes available. `code` is a string. `weight` is a finite numeric target as a fraction of portfolio value. |
+
+Both tables can arrive unsorted. Each must contain at most one row per `(timestamp, code)`. Input timestamps are normalized to UTC at nanosecond resolution. Target timestamps must match a timestamp in `bars`.
+
+The ordered timestamps in `bars` define the simulation clock. A target available at bar close fills at the open of the next supplied bar, including across a lunch break or overnight. A target on the final bar expires. Supply a common, non-overlapping bar grid across securities so the next bar opens at or after the signal time. A timestamp missing for every security is indistinguishable from a scheduled gap in the input.
+
+Targets at each signal timestamp form a complete portfolio snapshot. Any previously held security omitted from the snapshot is liquidated, and a snapshot of zero weights can close the entire portfolio. Between rebalances, the portfolio carries the same quantities and cash. A missing price for a held security or a nonzero target raises `ValueError`. Unheld securities may have sparse bars. An empty targets table with the required schema produces a cash-only run.
+
+The simulation starts with cash and a NAV of `1.0`. Rebalancing sizes target exposures using the portfolio's opening NAV before costs. Turnover is the sum of absolute traded notionals divided by that NAV. The proportional fee is `turn_over * transaction_cost_bps / 10_000` in the same units. The portfolio marks holdings to market at each close and raises `ValueError` if NAV cannot remain finite and positive. Negative weights and exposures above NAV are allowed under a cash accounting model without financing or borrow fees. Fills assume sufficient liquidity at the supplied open and use a single proportional cost. Market-specific order, liquidity, and settlement rules are outside this model.
+
+| Output | Columns |
+| --- | --- |
+| `performance` | `timestamp` is the bar close. `signal_timestamp` identifies the applied target and is null on bars without an applied target. `return` is the net simple return from the previous close, with zero on the first bar. `nav` is closing NAV, `turn_over` and `transaction_cost` use the opening NAV basis described above, and `leverage` is the closing gross exposure divided by closing NAV. |
+| `positions` | `timestamp`, `code`, and closing `weight`, expressed as a fraction of closing NAV. Only nonzero holdings appear. |
+
+```python
+from datetime import datetime, timezone
+
+import pyarrow as pa
+
+from alphamind.api import run_intraday_backtest
+
+first = datetime(2026, 1, 5, 1, 31, tzinfo=timezone.utc)
+second = first.replace(minute=32)
+third = first.replace(minute=33)
+bars = pa.table(
+    {
+        "timestamp": [first, second, third],
+        "code": ["A", "A", "A"],
+        "open": [100.0, 100.0, 106.0],
+        "close": [100.0, 105.0, 110.0],
+    }
+)
+targets = pa.table({"timestamp": [first], "code": ["A"], "weight": [1.0]})
+performance, positions = run_intraday_backtest(bars, targets, transaction_cost_bps=5.0)
+
+assert performance["signal_timestamp"].to_pylist() == [None, first, None]
+assert abs(performance["nav"][-1].as_py() - 1.0995) < 1e-12
+assert positions.num_rows == 2
+```
+
+Load stored bars and targets with `read_parquet` and save either output with `write_parquet`. Preserve the timestamp timezone in the Parquet schema. Generate target weights upstream from factors, prices, and risk exposures that were available at the signal time. The daily SQL strategy and its model-training pipeline use their existing trading-date schedule. See [Arrow and files](arrow-data.md) for Parquet usage.
+
+For daily performance, assign each closing timestamp to its trading session and compound the net simple returns as `prod(1 + r) - 1`, where `r` is the series of bar returns. For risk attribution, align security returns and exposures by full timestamp and code before passing them to the existing Arrow analysis functions, which expect the time key to be named `trade_date`. To reconcile with the reported bar return, calculate P&L up to the open using the incoming holdings and P&L from the open to the close using the post-trade holdings. Divide both contributions and the fee by the previous closing NAV. See [Performance, turnover, and risk attribution](performance-attribution.md).
+
+## Intraday backtesting from databases
+
+`run_sql_intraday_backtest(engine, start, end, *, strategy_id, bar_set_id=1, transaction_cost_bps=0.0)` reads bars and precomputed target weights from the selected backend and runs the same intraday simulation as `run_intraday_backtest`. The result contains the same Arrow performance and closing-position tables.
+
+The selected bars and targets both lie in the inclusive `[start, end]` range. The simulation begins in cash at the first bar in that range, with NAV of `1.0`. Include the next bar in the range to execute a target from the preceding bar. A target on the final selected bar expires, even when the database contains later bars. When both inputs for the range are empty, the performance and positions tables have zero rows and retain their schemas.
+
+Set `ALPHAMIND_MYSQL_URI`, `ALPHAMIND_POSTGRES_URI`, or `ALPHAMIND_CLICKHOUSE_URI` to an empty development database. Enable the `clickhouse` extra for ClickHouse. The example runs for each configured backend, creates the intraday tables, writes two bars and one target, then checks the net closing NAV after a five-basis-point fee. See [Database Engines](databases.md) for connection settings.
+
+```python
+import os
+from datetime import datetime, timezone
+
+import pyarrow as pa
+
+from alphamind.api import run_sql_intraday_backtest
+from alphamind.data.engines.sqlengine.mysql import SqlEngine as MySQLEngine
+from alphamind.data.engines.sqlengine.postgres import SqlEngine as PostgresEngine
+
+start = datetime(2026, 1, 5, 1, 31, tzinfo=timezone.utc)
+end = start.replace(minute=32)
+bars = pa.table(
+    {
+        "timestamp": [start, end],
+        "code": ["A", "A"],
+        "open": [100.0, 100.0],
+        "close": [100.0, 105.0],
+    }
+)
+targets = pa.table({"timestamp": [start], "code": ["A"], "weight": [1.0]})
+
+
+def replay(engine):
+    engine.create_intraday_tables()
+    engine.write_intraday_bars(bars, bar_set_id=10, mode="upsert")
+    engine.write_intraday_targets(targets, strategy_id=1, bar_set_id=10, mode="upsert")
+    performance, positions = run_sql_intraday_backtest(
+        engine, start, end, strategy_id=1, bar_set_id=10, transaction_cost_bps=5.0
+    )
+    assert performance["signal_timestamp"].to_pylist() == [None, start]
+    assert abs(performance["nav"][-1].as_py() - 1.0495) < 1e-12
+    assert positions.num_rows == 1
+    return performance, positions
+
+
+if "ALPHAMIND_MYSQL_URI" in os.environ:
+    with MySQLEngine(os.environ["ALPHAMIND_MYSQL_URI"], factor_tables=[]) as engine:
+        mysql_performance, mysql_positions = replay(engine)
+
+if "ALPHAMIND_POSTGRES_URI" in os.environ:
+    with PostgresEngine(os.environ["ALPHAMIND_POSTGRES_URI"], factor_tables=[]) as engine:
+        postgres_performance, postgres_positions = replay(engine)
+
+if "ALPHAMIND_CLICKHOUSE_URI" in os.environ:
+    from alphamind.data.engines.sqlengine.clickhouse import SqlEngine as ClickHouseEngine
+
+    with ClickHouseEngine(os.environ["ALPHAMIND_CLICKHOUSE_URI"]) as engine:
+        clickhouse_performance, clickhouse_positions = replay(engine)
+```
+
+Choose a `bar_set_id` matching the bar grid and a `strategy_id` matching the target series you intend to replay. See [Intraday bar and target storage](databases.md#intraday-bar-and-target-storage) for model names, write modes, and Arrow reads.
+
 ## Backtesting considerations
 
 - Define the return holding period and rebalancing frequency explicitly, and do not mistake overlapping windows for independent samples.
 - Check that forward returns are complete; database interfaces remove incomplete windows.
-- Include transaction costs, tradability, and suspension rules in research assumptions; the current strategy layer does not simulate matching fees automatically.
+- Include transaction costs, tradability, and suspension rules in research assumptions. The database `Strategy` reports gross returns, and `run_intraday_backtest` applies the configured proportional fee.
 - Save model dates, input data, and holdings so results remain auditable.

@@ -22,10 +22,30 @@ from alphamind.data.arrow import (
     with_column,
 )
 from alphamind.data.calendar import advanceDateByCalendar
+from alphamind.data.engines.sqlengine.repository import ArrowSQLRepository
 from alphamind.data.engines.utilities import _map_factors
+from alphamind.data.intraday import (
+    BAR_SCHEMA,
+    TARGET_SCHEMA,
+    intraday_bounds,
+    intraday_storage_rows,
+    positive_bigint,
+    prepare_intraday_bars,
+    prepare_intraday_targets,
+    sort_intraday_panel,
+    split_intraday_rows,
+)
 from alphamind.data.processing import factor_processing
 from alphamind.data.transformer import Transformer
 from alphamind.portfolio.riskmodel import FactorRiskModel
+
+
+def _intraday_select(model, schema, bounds):
+    first, last, bar_set_id = bounds
+    columns = [getattr(model, name) for name in schema.names[1:]]
+    return select(model.timestamp_ns.label("timestamp"), *columns).where(
+        model.bar_set_id == bar_set_id, model.timestamp_ns.between(first, last)
+    )
 
 
 class SqlEngineBase:
@@ -93,6 +113,76 @@ class SqlEngineBase:
     def _calendar_boundary(column, ref_date, period):
         value = advanceDateByCalendar("china.sse", ref_date, period)
         return value if isinstance(column.type, sa.DateTime) else value.date()
+
+    def create_intraday_tables(self) -> None:
+        """Create the bar and target tables if missing."""
+        tables = [self.models.IntradayBar.__table__, self.models.IntradayTarget.__table__]
+        self.metadata.create_all(self._engine, tables=tables)
+
+    def _write_intraday(self, model, panel, mode, batch_size, **identifiers):
+        if mode not in ("append", "upsert"):
+            raise ValueError("Intraday write mode must be append or upsert")
+        batch_size = positive_bigint(batch_size, "batch_size")
+        rows = intraday_storage_rows(panel, **identifiers)
+        repository = ArrowSQLRepository(engine=self._engine)
+        return repository.write(model, rows, mode=mode, batch_size=batch_size)
+
+    def write_intraday_bars(self, bars, *, bar_set_id=1, mode="append", batch_size=1000) -> int:
+        """Store timestamped bar rows in the selected bar set."""
+        return self._write_intraday(
+            self.models.IntradayBar,
+            prepare_intraday_bars(bars),
+            mode,
+            batch_size,
+            bar_set_id=bar_set_id,
+        )
+
+    def write_intraday_targets(
+        self, targets, *, strategy_id, bar_set_id=1, mode="append", batch_size=1000
+    ) -> int:
+        """Store target rows. Upsert updates individual keys within a snapshot."""
+        return self._write_intraday(
+            self.models.IntradayTarget,
+            prepare_intraday_targets(targets),
+            mode,
+            batch_size,
+            bar_set_id=bar_set_id,
+            strategy_id=strategy_id,
+        )
+
+    def _intraday_target_query(self, bounds, strategy_id):
+        model = self.models.IntradayTarget
+        return _intraday_select(model, TARGET_SCHEMA, bounds).where(
+            model.strategy_id == positive_bigint(strategy_id, "strategy_id")
+        )
+
+    def fetch_intraday_bars(self, start, end, *, bar_set_id=1) -> pa.Table:
+        """Read the full bar grid in an inclusive time range."""
+        bounds = intraday_bounds(start, end, bar_set_id)
+        query = _intraday_select(self.models.IntradayBar, BAR_SCHEMA, bounds)
+        return sort_intraday_panel(self._read(query).cast(BAR_SCHEMA))
+
+    def fetch_intraday_targets(self, start, end, *, strategy_id, bar_set_id=1) -> pa.Table:
+        """Read one strategy's target rows in an inclusive time range."""
+        bounds = intraday_bounds(start, end, bar_set_id)
+        query = self._intraday_target_query(bounds, strategy_id)
+        return sort_intraday_panel(self._read(query).cast(TARGET_SCHEMA))
+
+    def fetch_intraday_data(
+        self, start, end, *, strategy_id, bar_set_id=1
+    ) -> tuple[pa.Table, pa.Table]:
+        """Read bars and targets from one database statement snapshot."""
+        bounds = intraday_bounds(start, end, bar_set_id)
+        bars = _intraday_select(self.models.IntradayBar, BAR_SCHEMA, bounds)
+        targets = self._intraday_target_query(bounds, strategy_id)
+        columns = targets.selected_columns
+        zero = sa.literal(0.0)
+        query = bars.add_columns(zero.label("weight"), sa.literal(0).label("is_target")).union_all(
+            targets.with_only_columns(
+                columns.timestamp, columns.code, zero, zero, columns.weight, sa.literal(1)
+            )
+        )
+        return split_intraday_rows(self._read(query))
 
     def fetch_factors_meta(self):
         return self._read(select(self.models.FactorMaster))
