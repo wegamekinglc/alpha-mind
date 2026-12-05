@@ -24,6 +24,8 @@ To install Alpha-Mind as a dependency of another project:
 uv add alpha-mind
 ```
 
+Use `uv add 'alpha-mind[clickhouse]'` to include ClickHouse support for intraday replay in another project. See [ClickHouse setup](databases.md#clickhouse).
+
 Verify the import:
 
 ```bash
@@ -76,7 +78,7 @@ In a fresh output directory, the command prints `Created 20 Parquet artifacts` a
 | Factor evaluation | Four-quantile returns and industry settlement | `analysis/quantile_returns.parquet`, `settlement.parquet` |
 | Risk attribution | Idiosyncratic/style return decomposition and portfolio attribution | `analysis/*attribution.parquet`, `risk_contributions.parquet` |
 
-A database query is not a prerequisite for the local demo. See the [database documentation](databases.md) for standalone MySQL/PostgreSQL examples.
+The demo uses local Parquet files. Connection examples for MySQL, PostgreSQL, and ClickHouse are in the [database documentation](databases.md).
 
 ## Input data
 

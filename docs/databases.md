@@ -1,8 +1,10 @@
-# MySQL, PostgreSQL, and the ORM
+# Database Engines
 
-ConnectorX handles reads, while SQLAlchemy handles models, DDL, query compilation, and writes. Tabular results use `pyarrow.Table`. Some methods return a Python list, tuple, or dictionary as described below.
+The MySQL and PostgreSQL engines use ConnectorX for Arrow reads and SQLAlchemy for models, DDL, query compilation, and writes. The ClickHouse engine uses ClickHouse Connect to store and read intraday bars and target weights. Tabular results use `pyarrow.Table`. Some methods return a list, tuple, or dictionary as described below.
 
 ## Selecting a backend
+
+### MySQL and PostgreSQL
 
 ```python
 from alphamind.data.engines.sqlengine.mysql import SqlEngine as MySQLEngine
@@ -24,6 +26,26 @@ with PostgresEngine(postgres_url) as engine:
 
 Inject connection strings through secure configuration or secret management; never commit them to the repository.
 
+### ClickHouse
+
+Install the optional dependency and set a ClickHouse Connect HTTP or HTTPS DSN. Use the path of the DSN to name an existing database.
+
+```bash
+uv sync --frozen --extra clickhouse
+export ALPHAMIND_CLICKHOUSE_URI='http://alpha:alpha@localhost:8123/alpha'
+```
+
+```python
+import os
+
+from alphamind.data.engines.sqlengine.clickhouse import SqlEngine as ClickHouseEngine
+
+with ClickHouseEngine(os.environ["ALPHAMIND_CLICKHOUSE_URI"]) as engine:
+    engine.create_intraday_tables()
+```
+
+The ClickHouse engine provides the intraday storage and replay methods below. The daily market, factor, risk, and ORM interfaces described here belong to the MySQL and PostgreSQL engines.
+
 ## Data models
 
 MySQL models are located in `alphamind.data.dbmodel.models.mysql`, and PostgreSQL models in `...models.postgres`. Principal entities include:
@@ -31,6 +53,7 @@ MySQL models are located in `alphamind.data.dbmodel.models.mysql`, and PostgreSQ
 | Domain | Models |
 | --- | --- |
 | Security and index market data | `Market`, `IndexMarket` |
+| Intraday market bars and portfolio targets | `IntradayBar`, `IntradayTarget` |
 | Index constituents and weights | `IndexComponent`; MySQL also has `IndexWeight` |
 | Universes | `Universe` |
 | Industries | `Industry`; MySQL uses the `SwIndustryDaily` mapping |
@@ -90,6 +113,37 @@ Write modes:
 - `replace`: delete the entire table before inserting; use only for an explicitly authorized full rebuild.
 
 `write` returns the record count, or 0 for an empty table. The repository also accepts a SQLAlchemy `Table` or a table-name string. `read` always returns Arrow through ConnectorX.
+
+## Intraday bar and target storage
+
+Use the backend-specific `SqlEngine` for each database. `engine.create_intraday_tables()` creates the two intraday tables in the selected database and can be called again when they already exist. In MySQL and PostgreSQL, both models also belong to the corresponding `Base` used by `initdb`. In ClickHouse, the tables use `ReplacingMergeTree` with the same logical keys as the MySQL and PostgreSQL tables.
+
+| MySQL and PostgreSQL model | Table | Key columns | Value columns |
+| --- | --- | --- | --- |
+| `IntradayBar` | `intraday_bar` | `bar_set_id`, `timestamp_ns`, `code` | `open`, `close` |
+| `IntradayTarget` | `intraday_target` | `bar_set_id`, `strategy_id`, `timestamp_ns`, `code` | `weight` |
+
+Each `bar_set_id` identifies one source and bar grid, such as one-minute or five-minute bars. Each `strategy_id` identifies a series of target snapshots for that grid. Both IDs are positive signed 64-bit integers. Using separate bar sets keeps timestamps from different bar grids out of the same execution timeline.
+
+Use the `timestamp` column with a timezone-aware Arrow type when writing data. The engines store UTC epoch nanoseconds in `timestamp_ns` as `BIGINT` in MySQL and PostgreSQL and `Int64` in ClickHouse. Reads restore `timestamp[ns, tz=UTC]`. ClickHouse stores prices and weights as `Float64` and codes as `String`. MySQL stores codes as UTF-8 bytes in `VARBINARY(256)` to preserve exact case and trailing spaces regardless of the database collation. All three engines accept and return case-sensitive Arrow strings for codes, limited to 64 characters with NUL excluded.
+
+To load samples from Parquet, call `read_parquet` and pass the resulting Arrow tables to the write methods. The required columns are `timestamp`, `code`, `open`, and `close` for bars and `timestamp`, `code`, and `weight` for targets. Preserve the timestamp timezone when writing the Parquet inputs. See [Intraday bar backtesting](strategy-backtesting.md#intraday-bar-backtesting).
+
+| Method | Behavior |
+| --- | --- |
+| `write_intraday_bars(bars, *, bar_set_id=1, mode=..., batch_size=...)` | Write timestamped opening and closing prices and return the input row count. |
+| `write_intraday_targets(targets, *, strategy_id, bar_set_id=1, mode=..., batch_size=...)` | Write timestamped target weights and return the input row count. |
+| `fetch_intraday_bars(start, end, *, bar_set_id=1)` | Return the selected Arrow bars ordered by timestamp and code. |
+| `fetch_intraday_targets(start, end, *, strategy_id, bar_set_id=1)` | Return the selected Arrow targets ordered by timestamp and code. |
+| `fetch_intraday_data(start, end, *, strategy_id, bar_set_id=1)` | Return the selected `(bars, targets)` as Arrow tables. |
+
+MySQL and PostgreSQL use `mode="append"` by default and also accept `mode="upsert"`. Their default batch size is 1,000 rows. ClickHouse uses `mode="upsert"` for all writes and defaults to batches of 100,000 rows. Its reads use `FINAL` to select the row from the latest inserted part for each key, even before background merges finish. [ClickHouse ReplacingMergeTree documentation](https://clickhouse.com/docs/reference/engines/table-engines/mergetree-family/replacingmergetree)
+
+The combined read uses one SQL statement on each backend. ClickHouse commits each insert batch independently. If a batch fails, earlier batches stay visible. A replay can observe bars and targets from different updates while ingestion is running. Complete both loads before replaying a new data version.
+
+Upsert replaces rows at matching keys and preserves other rows at the same timestamp. Write revised targets under a new `strategy_id` when the revision omits a code previously present in the snapshot. Reads include both endpoints and accept timezone-aware Python `datetime` values or timezone-aware Arrow timestamp scalars. Empty reads return Arrow tables with the usual schemas.
+
+Use `run_sql_intraday_backtest` to fetch both tables and replay them. See [Intraday backtesting from databases](strategy-backtesting.md#intraday-backtesting-from-databases).
 
 ## Factor and market-data queries
 
@@ -185,4 +239,17 @@ export ALPHAMIND_POSTGRES_URI='postgresql+psycopg2://alpha:alpha@127.0.0.1:5432/
 uv run pytest tests/data/engines -q
 ```
 
-CI starts MySQL 8.4 and PostgreSQL 16 and performs real connection, DDL, Arrow query, dynamic factor-table, and upsert tests.
+To include ClickHouse service tests, set its DSN and enable the optional dependency for the test run.
+
+```bash
+export ALPHAMIND_CLICKHOUSE_URI='http://alpha:alpha@localhost:8123/alpha'
+uv run --frozen --extra clickhouse pytest tests/data/engines -q
+```
+
+CI starts MySQL 8.4 and PostgreSQL 16 for connection, DDL, Arrow query, dynamic factor-table, and upsert tests. It also exercises intraday storage and replay on ClickHouse 25.8.
+
+The intraday source parity test runs the same replay with Arrow tables, record batches, batch readers, Parquet, and the configured databases. It checks same-session fills and an overnight position against hand-calculated results.
+
+```bash
+uv run --frozen --extra clickhouse pytest tests/data/engines/test_intraday_sql.py -k each_data_source -q
+```

@@ -51,6 +51,7 @@ from alphamind.portfolio.constraints import (
 )
 from alphamind.portfolio.evolver import evolve_positions
 from alphamind.strategy import run_rank_backtest
+from alphamind.strategy.intraday import run_intraday_backtest, run_sql_intraday_backtest
 from alphamind.utilities import alpha_logger, map_freq
 
 __all__ = [
@@ -101,6 +102,8 @@ __all__ = [
     "ThresholdExecutor",
     "TargetVolExecutor",
     "ExecutionPipeline",
+    "run_intraday_backtest",
+    "run_sql_intraday_backtest",
     "alpha_logger",
     "map_freq",
 ]

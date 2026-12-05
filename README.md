@@ -6,7 +6,7 @@ Alpha-Mind is an Arrow-native framework for multi-factor research and portfolio 
 
 - **Unified data protocol**: tables exchanged across modules use `pyarrow.Table`; pandas is not used as a data interchange layer.
 - **File data**: Parquet, Arrow IPC, Feather, and CSV are supported; Parquet uses Zstandard compression by default.
-- **Database data**: ConnectorX reads Arrow data from MySQL, PostgreSQL, and SQLite; SQLAlchemy handles ORM, DDL, and writes.
+- **Database data**. ConnectorX reads Arrow data from MySQL, PostgreSQL, and SQLite. SQLAlchemy handles ORM, DDL, and writes. The optional ClickHouse engine stores and reads intraday replay inputs.
 - **Factor computation**: calc-flow-python provides time-series, cross-sectional, windowed, and SQL aggregation capabilities.
 - **Trading-calendar tools**: dal-python provides trading-day checks, date offsets, and rebalancing schedules.
 - **Portfolio optimization**: cvxpy supports linear programs, turnover constraints, mean-variance optimization, and target-volatility problems.
@@ -57,7 +57,7 @@ Time-series and cross-sectional expressions require `trade_date` and the entity 
 - [Trading calendars and rebalancing schedules](docs/calendar.md)
 - [Factor expressions](docs/factor-expressions.md)
 - [Data preprocessing](docs/data-preprocessing.md)
-- [MySQL and PostgreSQL](docs/databases.md)
+- [MySQL, PostgreSQL, and ClickHouse](docs/databases.md)
 - [Universes](docs/universes.md)
 - [Factor and quantile analysis](docs/factor-analysis.md)
 - [Risk models](docs/risk-models.md)
@@ -83,7 +83,7 @@ uv build
 uv run alphamind-benchmarks --output benchmark-results
 ```
 
-Tests use pytest, and Ruff handles both linting and formatting. The branch-coverage gate is 90%. Real database integration tests are configured through `ALPHAMIND_MYSQL_URI` and `ALPHAMIND_POSTGRES_URI`; they are skipped when these variables are not set.
+Tests use pytest, and Ruff handles both linting and formatting. The branch-coverage gate is 90%. The live database tests use `ALPHAMIND_MYSQL_URI`, `ALPHAMIND_POSTGRES_URI`, and `ALPHAMIND_CLICKHOUSE_URI`. Enable the `clickhouse` extra for the ClickHouse tests. Each backend's tests are skipped when its connection variable is unset.
 
 ## License
 

@@ -26,12 +26,23 @@ from alphamind.benchmarks.portfolio.rankbuild import (
     benchmark_build_rank,
     benchmark_build_rank_with_group,
 )
+from alphamind.benchmarks.runner import main as run_benchmark_cases
 from alphamind.benchmarks.settlement.simplesettle import (
     benchmark_simple_settle,
     benchmark_simple_settle_with_group,
 )
 
 if __name__ == "__main__":
+    run_benchmark_cases(
+        [
+            "--case",
+            "backtest_daily",
+            "--case",
+            "backtest_intraday",
+            "--output",
+            "benchmark-results/backtests/legacy",
+        ]
+    )
     benchmark_neutralize(3000, 10, 1000)
     benchmark_neutralize_with_groups(3000, 10, 1000, 30)
     benchmark_neutralize(30, 3, 50000)

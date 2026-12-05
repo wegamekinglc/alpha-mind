@@ -1,6 +1,6 @@
 # Benchmarks and Scheduled Jobs
 
-The benchmark command provides reproducible microbenchmarks covering preprocessing, ranked and percentage portfolios, full-history turnover, calc-flow, and Parquet I/O. Results are emitted as both JSON and Markdown.
+The benchmark command provides reproducible microbenchmarks covering preprocessing, ranked and percentage portfolios, full-history turnover, calc-flow, Parquet I/O, and bar backtesting. It prints a summary to the terminal and writes JSON and Markdown reports.
 
 ## Local execution
 
@@ -28,7 +28,34 @@ uv run alphamind-benchmarks \
   --output benchmark-results
 ```
 
-Available `--case` values are `winsorize`, `standardize`, `neutralize`, `rank_build`, `percent_build`, `calc_flow`, `calc_flow_shift`, `turnover`, and `parquet`.
+Available `--case` values are `winsorize`, `standardize`, `neutralize`, `rank_build`, `percent_build`, `calc_flow`, `calc_flow_shift`, `turnover`, `parquet`, `backtest_daily`, and `backtest_intraday`.
+
+## Backtest workloads
+
+```bash
+uv run --frozen alphamind-benchmarks \
+  --case backtest_daily --case backtest_intraday \
+  --size 10000 --samples 10 --warmup 3 \
+  --output benchmark-results/backtests
+```
+
+| Case | Market clock | Rebalance schedule |
+| --- | --- | --- |
+| `backtest_daily` | One bar per synthetic weekday with overnight and weekend gaps | Each closing target fills at the next session open |
+| `backtest_intraday` | Five-minute bars within morning and afternoon trading blocks | A target every six observed bars fills at the next available open |
+
+Both cases time Arrow validation and sorting, the replay of precomputed target weights with a five-basis-point fee, and the construction of returns and positions. Inputs are generated once before timing. `--size` and throughput count market price rows. The default suite and scheduled job include both cases.
+
+The original `python -m alphamind.benchmarks.benchmarks` entry point also runs both backtest cases and writes their reports under `benchmark-results/backtests/legacy`.
+
+### Reference measurements
+
+The local reference run used Python 3.13.9 and PyArrow 24.0.0 on WSL2 with an Intel Core i9-13900HX, pinned to one logical CPU. Each case used three warm-ups and ten measured samples.
+
+| Case | Median at 10,000 rows (ms) | Median at 480,000 rows (ms) |
+| --- | ---: | ---: |
+| `backtest_daily` | 3.913 | 161.570 |
+| `backtest_intraday` | 2.618 | 102.782 |
 
 ## Parameters
 

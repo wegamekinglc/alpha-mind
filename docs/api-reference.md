@@ -59,14 +59,17 @@ See [Factor expressions](factor-expressions.md) and [Data preprocessing](data-pr
 | --- | --- |
 | `alphamind.data.engines.sqlengine.mysql` | MySQL `SqlEngine` |
 | `alphamind.data.engines.sqlengine.postgres` | PostgreSQL `SqlEngine` |
+| `alphamind.data.engines.sqlengine.clickhouse` | ClickHouse `SqlEngine(dsn)` for intraday replay inputs, enabled by the `clickhouse` extra |
 | `alphamind.data.engines.sqlengine.repository` | `ArrowSQLRepository` |
-| `alphamind.data.dbmodel.models.mysql` | MySQL ORM models and `Base` |
-| `alphamind.data.dbmodel.models.postgres` | PostgreSQL ORM models and `Base` |
+| `alphamind.data.dbmodel.models.mysql` | MySQL ORM models including `IntradayBar`, `IntradayTarget`, and `Base` |
+| `alphamind.data.dbmodel.models.postgres` | PostgreSQL ORM models including `IntradayBar`, `IntradayTarget`, and `Base` |
 | `alphamind.data.engines.universe` | `Universe`, `OrUniverse`, `AndUniverse`, `XorUniverse`, `load_universe` |
 | `alphamind.data.engines.utilities` | `industry_list` |
 | `alphamind.data.engines.sqlengine.constants` | `risk_styles`, `industry_styles`, `macro_styles`, `total_risk_factors` |
 
-The `SqlEngine` query families include `fetch_codes*`, `fetch_factor*`, `fetch_dx_return*`, `fetch_industry*`, `fetch_risk_model*`, `fetch_benchmark*`, `fetch_trade_status*`, and `fetch_data*`.
+The MySQL and PostgreSQL `SqlEngine` query families include `fetch_codes*`, `fetch_factor*`, `fetch_dx_return*`, `fetch_industry*`, `fetch_risk_model*`, `fetch_benchmark*`, `fetch_trade_status*`, and `fetch_data*`.
+
+The MySQL, PostgreSQL, and ClickHouse engines provide `create_intraday_tables`, `write_intraday_bars`, `write_intraday_targets`, `fetch_intraday_bars`, `fetch_intraday_targets`, and `fetch_intraday_data`. See [Intraday bar and target storage](databases.md#intraday-bar-and-target-storage).
 
 `fetch_dx_return_range(..., include_label_end_date=True)` adds the actual
 window end date for each absolute forward return. See
@@ -136,6 +139,8 @@ The common model interface is `fit(x, y)`, `predict(x)`, `score(x, y)`, and `ic(
 | --- | --- |
 | `alphamind.strategy.strategy` | `RunningSetting`, `Strategy` |
 | `alphamind.strategy`, `alphamind.api` | `run_rank_backtest(panel, schedule, *, top_n)` |
+| `alphamind.strategy.intraday` | `run_intraday_backtest(bars, targets, *, transaction_cost_bps=0.0)` |
+| `alphamind.strategy.intraday` | `run_sql_intraday_backtest(engine, start, end, *, strategy_id, bar_set_id=1, transaction_cost_bps=0.0)` |
 | `alphamind.exceptions.exceptions` | `PortfolioBuilderException` |
 | `alphamind.benchmarks.runner` | `run_case`, `run_suite`, `WORKLOADS` |
 | `alphamind.bin.cli` | `main` with subcommands `initdb` and `backtest-parquet` |
@@ -145,6 +150,10 @@ The common model interface is `fit(x, y)`, `predict(x)`, `score(x, y)`, and `ic(
 policy. `Strategy.run(setting, return_diagnostics=True)` returns
 `(returns, positions, diagnostics)` as Arrow tables. See
 [Strategy backtesting](strategy-backtesting.md#turnover-limits-and-solver-failure).
+
+`run_intraday_backtest` is also available from `alphamind.api`. It returns Arrow performance and positions tables for timezone-aware bars and precomputed target weights. See [Intraday bar backtesting](strategy-backtesting.md#intraday-bar-backtesting).
+
+`run_sql_intraday_backtest` is available from `alphamind.api`. It reads the requested range from a MySQL, PostgreSQL, or ClickHouse engine and returns the same Arrow outputs. See [Intraday backtesting from databases](strategy-backtesting.md#intraday-backtesting-from-databases).
 
 Command-line entry points are `alphamind` and `alphamind-benchmarks`. See
 [Ranked backtesting with Parquet](parquet-backtesting.md) for the ranking API

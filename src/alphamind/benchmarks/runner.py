@@ -23,6 +23,7 @@ from alphamind.data.winsorize import winsorize_normal
 from alphamind.formula import MA, SHIFT, CSRank
 from alphamind.portfolio.percentbuilder import percent_build
 from alphamind.portfolio.rankbuilder import rank_build
+from alphamind.strategy.intraday import run_intraday_backtest
 
 
 def _matrix_operation(size, operation):
@@ -99,6 +100,58 @@ def _turnover_operation(size):
     return lambda: calculate_turn_over(table)
 
 
+def _backtest_bar_ends(n_bars, intraday):
+    # UTC close times for synthetic UTC+8 trading sessions.
+    close_minutes = np.array([7 * 60])
+    if intraday:
+        five_minute_closes = np.arange(5, 121, 5)
+        close_minutes = np.concatenate((90 + five_minute_closes, 300 + five_minute_closes))
+    n_days = (n_bars + close_minutes.size - 1) // close_minutes.size
+    weekdays = np.busday_offset(np.datetime64("2026-01-05"), np.arange(n_days))
+    bar_ends = weekdays[:, None] + close_minutes.astype("timedelta64[m]")
+    return bar_ends.ravel()[:n_bars].astype("datetime64[us]")
+
+
+def _backtest_operation(size, *, intraday):
+    rng = np.random.default_rng(42)
+    n_assets = min(100, max(1, size // 4))
+    n_bars, extra = divmod(size, n_assets)
+    bar_ends = _backtest_bar_ends(n_bars, intraday)
+    timestamp = pa.timestamp("us", tz="UTC")
+    codes = pa.array([f"{index:06d}" for index in range(n_assets + extra)])
+
+    rows_per_bar = np.full(n_bars, n_assets)
+    rows_per_bar[-1] += extra
+    # Put remainder quotes on the last bar without changing the target universe.
+    bar_codes = np.concatenate(
+        (np.tile(np.arange(n_assets), n_bars), np.arange(n_assets, n_assets + extra))
+    )
+    opens = rng.uniform(99.0, 101.0, size)
+    bars = pa.table(
+        {
+            "timestamp": pa.array(np.repeat(bar_ends, rows_per_bar), type=timestamp),
+            "code": codes.take(bar_codes),
+            "open": opens,
+            "close": opens * rng.uniform(0.999, 1.001, size),
+        }
+    )
+
+    rebalance_every = 6 if intraday else 1
+    signal_times = bar_ends[:-1:rebalance_every]
+    rebalance_indices = np.arange(signal_times.size)
+    n_selected = max(1, n_assets // 2)
+    target_codes = (rebalance_indices[:, None] + np.arange(n_selected)) % n_assets
+    exposure = np.where(rebalance_indices % 2 == 0, 0.8, 0.6)
+    targets = pa.table(
+        {
+            "timestamp": pa.array(np.repeat(signal_times, n_selected), type=timestamp),
+            "code": codes.take(target_codes.ravel()),
+            "weight": np.repeat(exposure / n_selected, n_selected),
+        }
+    )
+    return lambda: run_intraday_backtest(bars, targets, transaction_cost_bps=5.0)
+
+
 def _parquet_operation(size):
     table = pa.table(
         {
@@ -125,6 +178,8 @@ WORKLOADS: dict[str, Callable[[int], Callable[[], object]]] = {
     "calc_flow": _calc_flow_operation,
     "calc_flow_shift": _calc_flow_shift_operation,
     "turnover": _turnover_operation,
+    "backtest_daily": lambda size: _backtest_operation(size, intraday=False),
+    "backtest_intraday": lambda size: _backtest_operation(size, intraday=True),
     "parquet": _parquet_operation,
 }
 
@@ -223,7 +278,8 @@ def get_parser():
 
 def main(argv=None):
     args = get_parser().parse_args(argv)
-    run_suite(args.output, args.size, args.samples, args.warmup, args.cases)
+    report = run_suite(args.output, args.size, args.samples, args.warmup, args.cases)
+    print(_summary(report), end="")
     return 0
 
 

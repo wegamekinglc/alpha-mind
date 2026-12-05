@@ -8,8 +8,18 @@ Created on 2017-6-29
 from sqlalchemy import BigInteger, Column, DateTime, Float, Index, Integer, String, Text
 from sqlalchemy.orm import declarative_base
 
+from alphamind.data.dbmodel.models.intraday import IntradayBarColumns, IntradayTargetColumns
+
 Base = declarative_base()
 metadata = Base.metadata
+
+
+class IntradayBar(IntradayBarColumns, Base):
+    pass
+
+
+class IntradayTarget(IntradayTargetColumns, Base):
+    pass
 
 
 class Categories(Base):

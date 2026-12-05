@@ -62,14 +62,21 @@ export ALPHAMIND_POSTGRES_URI='postgresql+psycopg2://alpha:alpha@127.0.0.1:5432/
 uv run pytest tests/data/engines -q
 ```
 
-Real-service tests are skipped when URI variables are unset; SQLite file-database tests still cover principal query and repository behavior. CI runs all integration tests against MySQL 8.4 and PostgreSQL 16 services.
+To include ClickHouse intraday tests, enable the extra and set a ClickHouse HTTP or HTTPS test connection. See [ClickHouse setup](databases.md#clickhouse).
+
+```bash
+export ALPHAMIND_CLICKHOUSE_URI='http://alpha:alpha@localhost:8123/alpha'
+uv run --frozen --extra clickhouse pytest tests/data/engines -q
+```
+
+Real-service tests are skipped when URI variables are unset. SQLite file-database tests still cover principal query and repository behavior. CI runs service integration tests against MySQL 8.4, PostgreSQL 16, and ClickHouse 25.8.
 
 ## CI
 
 `.github/workflows/ci.yml` contains:
 
 1. **Quality**: Ruff lint and format checks on Python 3.13.
-2. **Test**: a Python 3.9–3.14 matrix with MySQL and PostgreSQL services; Python 3.13 generates the branch-coverage report.
+2. **Test** runs a Python 3.9–3.14 matrix with MySQL, PostgreSQL, and ClickHouse services. Python 3.13 generates the branch-coverage report.
 3. **Notebooks**: executes all notebooks on Python 3.13 with a Jupyter kernel.
 4. **Package**: builds the wheel and source distribution, installs the wheel in an isolated environment, and checks imports and both CLIs.
 
