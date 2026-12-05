@@ -11,7 +11,7 @@ executor = NaiveExecutor()
 turn_over, executed = executor.execute(target)
 ```
 
-This executor always accepts the complete target holdings. Initial turnover is the sum of absolute target weights; only after `set_current` is called are subsequent turnover values calculated relative to current holdings.
+This executor always accepts the complete target holdings and returns `(turn_over, executed)` as a float and an Arrow table. Initial turnover is the sum of absolute target weights. Call `set_current` to use executed holdings as the baseline for the next execution.
 
 ## ThresholdExecutor
 
@@ -41,7 +41,7 @@ executor.set_current(executed)
 executor.update({"return": realized_return})
 ```
 
-No scaling is applied until the return window is full. Afterward, a multiplier is calculated from the return standard deviation and average historical leverage, then applied to target weights. Every `set_current` records current absolute leverage, and `update` appends realized portfolio returns.
+No scaling is applied until the return window is full. Afterward, the executor multiplies target weights by `target_vol / volatility * average_leverage`, using the sample standard deviation of returns and the mean gross leverage over the stored window. The multiplier is 1.0 when volatility is zero. Every `set_current` records gross leverage, and `update` appends one realized portfolio return.
 
 ## ExecutionPipeline
 
@@ -81,4 +81,4 @@ weights = executed["weight"].to_numpy(zero_copy_only=False)
 
 Production applications should also model trading status, suspensions, price limits, minimum order sizes, and fees. Current executors implement only the weight-level rules above and do not simulate order matching.
 
-See `run_file_backtest` in `examples/parquet_demo/demo.py` for a complete daily-execution example.
+See [`run_file_backtest` in the Parquet demo](../examples/parquet_demo/demo.py) for a complete daily-execution example.

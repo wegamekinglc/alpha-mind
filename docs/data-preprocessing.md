@@ -4,12 +4,24 @@ Preprocessing functions operate on NumPy numerical matrices. Arrow tables enter 
 
 ## Standard workflow
 
+Start with an Arrow table `section` for one trading date. Keep factor, risk, and optional group-label rows in the same asset order.
+
 ```python
+import numpy as np
+import pyarrow as pa
+
 from alphamind.data.arrow import to_numpy, with_column
 from alphamind.data.processing import factor_processing
 from alphamind.data.standardize import standardize
 from alphamind.data.winsorize import winsorize_normal
 
+section = pa.table(
+    {
+        "momentum": [0.1, 0.4, 0.2, 0.3, 0.0, -0.2],
+        "value": [0.3, 0.1, -0.1, 0.0, 0.2, 0.4],
+        "SIZE": [0.2, 0.4, 0.3, -0.1, -0.2, 0.1],
+    }
+)
 values = to_numpy(section, ["momentum", "value"], dtype=float)
 risk = to_numpy(section, ["SIZE"], dtype=float)
 processed = factor_processing(
@@ -25,10 +37,10 @@ for index, name in enumerate(["momentum", "value"]):
 The processing order is fixed:
 
 1. Run each `pre_process` step in order.
-2. When `risk_factors` is provided, remove all-zero risk columns and neutralize by regression.
+2. When `risk_factors` is provided, drop columns whose sum across the supplied rows is exactly zero, then neutralize by regression. Centered risk columns can also meet that condition. To use them in the regression, call `neutralize` directly.
 3. Run each `post_process` step in order.
 
-`groups` is passed to every processor and to the neutralization function for finer-grained processing.
+`groups` is passed to every processor and to the neutralization function for finer-grained processing. Use one integer group ID per row if neutralizing by group.
 
 ## Winsorization
 
@@ -36,9 +48,10 @@ The processing order is fixed:
 from alphamind.data.winsorize import NormalWinsorizer, winsorize_normal
 
 clipped = winsorize_normal(values, num_stds=3, ddof=1, method="flat")
+train_values, test_values = values[:4], values[4:]
 processor = NormalWinsorizer(num_stds=3, method="flat")
 processor.fit(train_values)
-test_values = processor.transform(test_values)
+clipped_test = processor.transform(test_values)
 ```
 
 - `flat` clips values outside the normal mean interval to its boundaries.
@@ -64,14 +77,15 @@ The standard-deviation floor is `1e-8` to prevent division by zero for constant 
 ```python
 from alphamind.data.neutralize import neutralize
 
+industry = np.array([0, 1, 0, 1, 2, 2])
 residual = neutralize(risk, values)
 residual_by_industry = neutralize(risk, values, groups=industry)
 residual, detail = neutralize(risk, values, detail=True)
 ```
 
-`risk` has shape `(n_samples, n_risks)`, while `values` may be one- or two-dimensional. With `detail=True`, the dictionary contains:
+`risk` has shape `(n_samples, n_risks)`. Supply `values` as a vector or a matrix and `groups`, if used, as one integer group ID per row. The residuals have shape `(n_samples, n_values)`, including a single column for a vector input. With `detail=True`, the function returns `(residuals, detail)`. Both entries in `detail` have shape `(n_samples, n_risks, n_values)`:
 
-- `exposure`: regression exposure corresponding to each risk factor.
+- `exposure`: regression coefficients, repeated for each row in the regression's group.
 - `explained`: the return or factor component explained by the risk factors.
 
 A pseudoinverse fallback is used when the primary solve fails. Neutralization does not mean deleting risk data; portfolio construction may still require the original exposure matrix.
@@ -82,12 +96,13 @@ A pseudoinverse fallback is used when the primary solve fails. Neutralization do
 from alphamind.data.quantile import quantile
 from alphamind.data.rank import percentile, rank
 
-zero_based_rank = rank(values)
-percentiles = percentile(values)
-bins = quantile(values[:, 0], n_bins=5)
+signal = values[:, 0]
+zero_based_rank = rank(signal)
+percentiles = percentile(signal)
+bins = quantile(signal, n_bins=5)
 ```
 
-`rank` is zero-based; `percentile` maps to `[0, 1]`; and `quantile` returns zero-based bucket numbers. `CSRank` and `CSQuantiles` are instead calc-flow expressions for Arrow panels.
+Use a one-dimensional signal with one value per asset. `rank` and `percentile` return column arrays. Ranks start at zero, percentiles lie in `[0, 1]`, and `quantile` returns a one-dimensional array of zero-based bucket numbers. See [Factor expressions](factor-expressions.md#cross-sectional-groups) for cross-sectional calculations on Arrow panels.
 
 ## Avoiding data leakage
 
@@ -97,4 +112,4 @@ bins = quantile(values[:, 0], n_bins=5)
 - Do not treat nulls from incomplete windows as zero during training.
 - Use identical feature ordering and processing pipelines for training and prediction.
 
-See `process_features` in `examples/parquet_demo/demo.py` for complete cross-section-by-cross-section processing.
+See [`process_features` in the Parquet demo](../examples/parquet_demo/demo.py) for complete cross-section-by-cross-section processing.

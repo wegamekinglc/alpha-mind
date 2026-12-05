@@ -59,11 +59,11 @@ profile = model.get_risk_profile(["A", "B"])
 
 Input requirements:
 
-- The covariance table identifies rows with `Factor`; risk-factor column names must match the exposure-table columns.
+- Use `Factor` to identify covariance rows. The model uses the sorted factor names shared by the covariance columns, exposure columns, and, when present, `Factor` labels. With no `Factor` column, covariance rows must already be in sorted factor-name order.
 - Metadata such as `FactorID` and `trade_date` is not treated as numerical risk factors.
 - The exposure table contains one asset per row, and `code` determines the default matrix order.
 - The idiosyncratic-risk column may be named `idsync` or `srisk`; when constructing a local model directly, its values are interpreted as variances.
-- Database engines convert database covariance and percentage-based idiosyncratic risk to decimal variances before constructing `FactorRiskModel`.
+- To construct `FactorRiskModel`, the database engines divide database covariance entries by 10,000 and square the percentage-based specific volatility before dividing by 10,000.
 
 ## Retrieving subsets
 

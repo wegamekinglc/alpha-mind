@@ -5,17 +5,29 @@ Alpha-Mind expressions are defined in `alphamind.formula` and bound to calc-flow
 ## Basic usage
 
 ```python
+import datetime as dt
+import pyarrow as pa
+
 from alphamind.data import Transformer
 from alphamind.formula import LAST, MA, SHIFT, CSRank
 
+source = pa.table(
+    {
+        "trade_date": [dt.date(2026, 1, 5)] * 2 + [dt.date(2026, 1, 6)] * 2,
+        "code": ["A", "B", "A", "B"],
+        "close": [10.0, 20.0, 11.0, 19.0],
+        "raw_momentum": [0.1, 0.3, 0.4, 0.2],
+    }
+)
 expressions = {
     "raw": LAST("close"),
     "lag_1": SHIFT("close", 1),
-    "mean_5": MA(5, "close"),
+    "mean_2": MA(2, "close"),
     "cross_section_rank": CSRank("raw_momentum"),
 }
 transformer = Transformer(expressions)
-result = transformer.transform("code", arrow_table)
+result = transformer.transform("code", source)
+assert result["lag_1"].to_pylist() == [None, None, 10.0, 20.0]
 ```
 
 `factor_pool` may also be a single string, expression, list, or tuple. For a dictionary, keys are output names and values are expressions or raw column names. `transformer.names` is sorted by output name, and `transformer.dependency` lists the required input columns.
@@ -63,10 +75,10 @@ These grouping columns must be present in the input. Time-series and cross-secti
 
 ## Input ordering and output keys
 
-Order-dependent expressions sort by `trade_date` and the entity column before calculating. Results contain only expression outputs, not input keys. Attach keys safely with:
+When any expression requires ordering, `Transformer` drops rows with null date, entity, or cross-sectional group keys and sorts the remaining rows by `trade_date` and entity before calculating. Use unique `(trade_date, code)` keys for a well-defined sequence. For this example, attach keys to the Arrow result with:
 
 ```python
-from alphamind.data import drop_nulls, with_column
+from alphamind.data.arrow import drop_nulls, with_column
 
 ordered = drop_nulls(source, ["trade_date", "code"], drop_nan=False)
 ordered = ordered.sort_by([("trade_date", "ascending"), ("code", "ascending")])
@@ -75,18 +87,19 @@ features = with_column(features, "trade_date", ordered["trade_date"])
 features = with_column(features, "code", ordered["code"])
 ```
 
-When additional grouping fields contain invalid keys, clean them first and ensure that the input used to reattach keys has exactly the same rows as Transformer's cleaned input. Nulls in windowed columns should be filtered only after calculation.
+When expressions use additional grouping fields, include their names in the `drop_nulls` call above. Leave null values in windowed factor columns until after calculation so the window still uses the original sequence. For formulas that only reference or combine columns row by row, the transformer preserves the input row order.
 
 ## Serialization
 
 ```python
-from alphamind.formula import LAST, SHIFT, decode_formula, encode_formula
+from alphamind.formula import SHIFT, decode_formula, encode_formula
 
-formula = {"raw": LAST("x"), "lag": SHIFT("x", 1)}
+formula = SHIFT("close", 1)
 encoded = encode_formula(formula)
 restored = decode_formula(encoded)
+assert restored.fields == ["close"]
 ```
 
-Model descriptions also store expressions and restore them automatically when loaded. Do not deserialize serialized content directly from untrusted sources.
+`encode_formula` accepts one expression and returns a dictionary containing its serialized form, type, dependencies, and window. Encode expressions individually when working with a named factor dictionary. Model descriptions store and restore their own expressions when loaded. Only decode serialized content from a trusted source.
 
-See `calculate_features` in `examples/parquet_demo/demo.py` for a complete expression example.
+See [`calculate_features` in the Parquet demo](../examples/parquet_demo/demo.py) for a complete expression example.

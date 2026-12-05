@@ -17,7 +17,7 @@ Python 3.9 and later are supported; CI covers Python 3.9–3.14.
 ## Quick start
 
 ```bash
-git clone https://github.com/alpha-miner/alpha-mind.git
+git clone https://github.com/wegamekinglc/alpha-mind.git
 cd alpha-mind
 uv sync --frozen --group dev
 uv run python examples/parquet_demo/demo.py
@@ -47,7 +47,7 @@ transformer = Transformer({"rank": CSRank("value"), "mean_2": MA(2, "value")})
 result = transformer.transform("code", read_parquet("source.parquet"))
 ```
 
-Time-series and cross-sectional expressions require `trade_date` and the grouping column `code`. `Transformer` results contain only expression outputs; when key columns are needed, reattach them from the sorted input.
+Time-series and cross-sectional expressions require `trade_date` and the entity column `code`. To reattach keys to the expression outputs, use the [same cleaned and sorted input](docs/factor-expressions.md#input-ordering-and-output-keys).
 
 ## Documentation
 

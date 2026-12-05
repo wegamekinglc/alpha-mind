@@ -4,7 +4,11 @@ The strategy layer connects data loading, period-by-period model training, portf
 
 ## Database strategy
 
+For this MySQL example, set `DB_VENDOR=mysql` and `ALPHAMIND_MYSQL_URI` before starting Python. The database must contain the research tables and history used by the selected universe and model.
+
 ```python
+import os
+
 from alphamind.data.engines.universe import Universe
 from alphamind.formula import LAST
 from alphamind.model import LinearRegression
@@ -26,7 +30,7 @@ data_meta = DataMeta(
     pre_process=["winsorize_normal", "standardize"],
     post_process=["standardize"],
     warm_start=4,
-    data_source="mysql+pymysql://user:password@localhost/alpha",
+    data_source=os.environ["ALPHAMIND_MYSQL_URI"],
 )
 strategy = Strategy(
     alpha_model,
@@ -55,7 +59,7 @@ setting = RunningSetting(
 returns, positions = strategy.run(setting)
 ```
 
-`Strategy` currently instantiates the default MySQL `SqlEngine`. PostgreSQL users can build workflows from its query engine and the low-level portfolio modules, or provide an engine adapter similar to the tests. Do not assume that this class switches backends automatically merely because the PostgreSQL query interface is consistent.
+`Strategy` and `DataMeta` use the shared `SqlEngine` import. PostgreSQL is the default and `DB_VENDOR=mysql` selects MySQL. Use a matching data-source URI, industry category, and benchmark identifier for the selected backend. See [Databases](databases.md#selecting-a-backend).
 
 ## Data preparation
 
@@ -79,11 +83,11 @@ Join keys are `trade_date` and `code`. Missing benchmark weights are filled with
 | `weights_bandwidth` | Generate lower and upper bounds around benchmark weights |
 | `bounds` | Box-constraint definitions used by `LinearConstraints` |
 | `rebalance_method` | `risk_neutral`, `rank`, `long_short`, `mean_variance`, `target_vol` |
-| `executor` | `NaiveExecutor` by default; replaceable with another executor or compatible custom object |
-| `turn_over_target` | Passed as an additional keyword for the linear turnover constraint |
-| `target_vol`, `risk_model` | Passed through internal options to the corresponding portfolio method |
+| `executor` | Defaults to `NaiveExecutor`. Assign a replacement to `setting.executor` before calling `run` |
+| `turn_over_target` | Positive L1 limit for linear rebalancing when previous holdings are available |
+| `target_vol` | Supply a nonnegative active-volatility target when selecting `target_vol` |
 
-The `rank` method also requires `use_rank`; the current `Strategy._calculate_pos` does not forward this parameter. Call `er_portfolio_analysis` directly or extend this method when using ranked construction. Mean-variance and target-volatility methods use the factor risk model already read.
+For ranked construction, call `er_portfolio_analysis` directly with `use_rank`. The strategy does not forward this parameter. Mean-variance and target-volatility methods use the factor risk model fetched through `DataMeta.risk_model`.
 
 ## Outputs
 
@@ -91,7 +95,7 @@ The `rank` method also requires `use_rank`; the current `Strategy._calculate_pos
 
 ### returns
 
-Each row is a return record, with the first row representing the initial zero point:
+The first row is the initial zero point on the first processed rebalance date. Scheduled dates with no rows after the data joins are skipped. Returns and turnover from each rebalance are recorded on the next processed rebalance date. For the final rebalance, the output date is calculated by advancing the last processed date by the configured frequency on the China SSE calendar.
 
 - `returns`: portfolio logarithmic return.
 - `turn_over`: execution turnover.
@@ -130,5 +134,5 @@ When local files have no SQL Universe, risk tables, or model-training interface,
 - Define the return holding period and rebalancing frequency explicitly, and do not mistake overlapping windows for independent samples.
 - Check that forward returns are complete; database interfaces remove incomplete windows.
 - Include transaction costs, tradability, and suspension rules in research assumptions; the current strategy layer does not simulate matching fees automatically.
-- When optimization is infeasible, the strategy logs a warning and attempts full rebalancing; inspect these warnings during research.
+- If construction raises `PortfolioBuilderException`, the strategy logs a warning and retries with no turnover limit. Other constraints still apply, and the retry can also fail.
 - Save model dates, input data, and holdings so results remain auditable.

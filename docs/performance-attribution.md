@@ -47,7 +47,7 @@ A separate turnover series is calculated for every column other than `trade_date
 sum(abs(current_weight - previous_weight))
 ```
 
-The first period is measured against an empty portfolio, and securities that disappear or appear are assigned zero weight as needed. This convention does not divide by two. Executors return turnover using the same L1 convention.
+Use one row per date and security. The Arrow result has one row per date, in chronological order. The first period is measured against an empty portfolio, and securities that disappear or appear are assigned zero weight as needed. Executors use the same full L1 convention.
 
 ## Security-level risk attribution
 
@@ -67,7 +67,7 @@ Input tables must have identical row counts and asset ordering:
 - `next_bar_returns`: the `return` column corresponding to holdings.
 - `risk_table`: every non-key column is treated as a risk factor.
 
-For each security, `explained` contains `idiosyncratic` and each risk factor's return contribution; the columns sum to `weight * return`. `exposure` reports risk-exposure contributions by date.
+The regression runs independently for each date. The `explained` Arrow table retains the holdings' keys and contains `idiosyncratic` and one return-contribution column per risk factor. These contribution columns sum to `weight * return` for each row. The second Arrow table, `exposure`, contains the regression coefficients for each date multiplied by that date's first input row's weight. Use `aggregate_attribution(explained)` for portfolio return contributions.
 
 ## Portfolio performance attribution
 

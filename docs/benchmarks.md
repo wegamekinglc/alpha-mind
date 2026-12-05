@@ -1,6 +1,6 @@
 # Benchmarks and Scheduled Jobs
 
-The benchmark command provides reproducible microbenchmarks covering preprocessing, ranked portfolios, full-history turnover, calc-flow, and Parquet I/O. Results are emitted as both JSON and Markdown.
+The benchmark command provides reproducible microbenchmarks covering preprocessing, ranked and percentage portfolios, full-history turnover, calc-flow, and Parquet I/O. Results are emitted as both JSON and Markdown.
 
 ## Local execution
 
@@ -32,9 +32,9 @@ Available `--case` values are `winsorize`, `standardize`, `neutralize`, `rank_bu
 
 ## Parameters
 
-- `--size`: workload row count; must be greater than 0.
-- `--samples`: number of measured runs; must be greater than 0.
-- `--warmup`: number of warm-up runs; may be 0.
+- `--size`: workload row count, defaulting to 10,000. It must be positive.
+- `--samples`: number of measured runs, defaulting to 10. It must be positive.
+- `--warmup`: number of warm-up runs, defaulting to 3. It may be zero.
 - `--output`: result directory, defaulting to `benchmark-results`.
 - `--case`: repeat to select multiple cases; all cases run by default.
 
@@ -43,7 +43,7 @@ Available `--case` values are `winsorize`, `standardize`, `neutralize`, `rank_bu
 `results.json` contains:
 
 - Schema version and UTC creation time.
-- Git commit and Alpha-Mind version.
+- Git commit from `GITHUB_SHA` (recorded as `local` when unset) and the installed Alpha-Mind version.
 - Python version and operating-system platform.
 - Raw seconds, minimum, maximum, mean, and median for every case.
 - Rows processed per second, calculated from the median.

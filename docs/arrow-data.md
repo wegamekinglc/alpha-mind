@@ -2,7 +2,7 @@
 
 ## Data boundaries
 
-`alphamind.data.arrow` is the boundary between files, databases, and internal numerical calculations. Public read and write functions return `pyarrow.Table`; `pa.RecordBatch` and `pa.RecordBatchReader` are also accepted as write inputs.
+`alphamind.data.arrow` is the boundary between files, databases, and internal numerical calculations. Reads return a `pyarrow.Table`. Writes accept tables, record batches, record-batch readers, and objects with a `to_pyarrow()` method. A write returns the destination `pathlib.Path`.
 
 ```python
 import pyarrow as pa
@@ -28,7 +28,7 @@ vector = column_values(loaded, "value")  # shape: (n,)
 | Format | Extensions | Read | Write | Notes |
 | --- | --- | --- | --- | --- |
 | Parquet | `.parquet`, `.pq` | `read_parquet` / `read_table` | `write_parquet` / `write_table` | Zstandard compression by default |
-| Arrow IPC | `.arrow`, `.ipc` | `read_table` | `write_table` | Reads IPC files or streams |
+| Arrow IPC | `.arrow`, `.ipc` | `read_table` | `write_table` | Reads IPC files or streams and writes Feather V2 IPC files by default |
 | Feather | `.feather` | `read_table` | `write_table` | Arrow Feather files |
 | CSV | `.csv` | `read_table` | `write_table` | Accepts PyArrow CSV options |
 
@@ -55,8 +55,8 @@ IPC and Feather do not support these `columns` / `filters` arguments. CSV suppor
 
 `as_arrow` and file reads normalize common external types:
 
-- Date, timestamp, and time-series columns whose names end in `date` or equal `updatetime` are converted to `timestamp[us, UTC]`.
-- Timezone-naive values are interpreted as UTC; values with other timezones are converted to UTC.
+- All Arrow date columns are converted to `timestamp[us, UTC]`.
+- For names ending in `date` or equal to `updatetime` (case-insensitive), string and null columns are cast to timestamps. Naive timestamps are assigned UTC and keep their original precision. Timezone-aware timestamps are converted to `timestamp[us, UTC]`.
 - Binary, large binary, and large string are converted to string.
 - Decimal is converted to float64.
 
@@ -80,14 +80,15 @@ clean = drop_nulls(clean, ["code", "value"])
 clean = drop_duplicates(clean, ["code"])
 clean = with_column(clean, "value", [2.0, 3.0])
 new_table = from_numpy([[1.0, 2.0], [3.0, 4.0]], names=["f1", "f2"])
-weights = align_values(["A", "B"], clean["code"], clean["value"], default=0.0)
+weights = align_values(["000002", "000003"], clean["code"], clean["value"], default=0.0)
+assert weights.to_pylist() == [3.0, 0.0]
 ```
 
 - `drop_nulls` also removes floating-point NaN values by default.
-- `drop_duplicates` keeps the first row for each key and does not sort automatically.
+- `drop_duplicates` keeps the first row for each key in input order. An empty key list returns an empty table with the input schema.
 - `from_numpy` accepts one- or two-dimensional arrays; a one-dimensional array becomes a single column.
 - `with_column` replaces an identically named column or appends one when absent.
-- `align_values` aligns codes and values with an Arrow index kernel rather than constructing a Python dictionary row by row. The last value is used for duplicate source codes, and missing target codes receive `default`.
+- `align_values` preserves target code order and returns an Arrow array. The last value is used for duplicate source codes. Missing target codes and matched null values receive `default`.
 
 ## Data-quality recommendations
 
