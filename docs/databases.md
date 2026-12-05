@@ -131,6 +131,32 @@ Common queries:
 
 Range interfaces accept `start_date` and `end_date`, or explicit `dates`. Pass explicit dates in chronological order when fetching returns. The return queries extend the market-data read past the last requested date to fill the forward window. A row is returned only when every required observation is available. See [Return horizons and frequency](calendar.md#return-horizons-and-frequency).
 
+### Forward return window end dates
+
+```python
+labels = engine.fetch_dx_return_range(
+    universe,
+    dates=["2026-01-05", "2026-01-06"],
+    horizon=1,
+    offset=1,
+    include_label_end_date=True,
+)
+```
+
+Both MySQL and PostgreSQL return an Arrow table sorted by `(trade_date, code)`.
+The default columns are `trade_date`, `code`, and `dx`. The keyword-only flag
+adds `label_end_date`, a UTC microsecond timestamp like `trade_date`. Use the
+flag for absolute security returns. Combining it with a non-null `benchmark`
+raises `ValueError`.
+
+Within each security's market observations, the window starts `offset + 1`
+rows after the sample and includes `horizon + 1` rows. The engine sums the log
+returns of those rows into `dx` and takes the last row's trading date as
+`label_end_date`. A gap in observations, such as a trading suspension, can move
+the window end later for one security. Incomplete windows are omitted. The
+[training cutoff](machine-learning.md#training-with-completed-return-labels)
+uses this date to decide whether the label can enter the training window.
+
 ## Risk models and data packages
 
 ```python

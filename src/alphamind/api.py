@@ -50,6 +50,7 @@ from alphamind.portfolio.constraints import (
     create_box_bounds,
 )
 from alphamind.portfolio.evolver import evolve_positions
+from alphamind.strategy import run_rank_backtest
 from alphamind.utilities import alpha_logger, map_freq
 
 __all__ = [
@@ -109,6 +110,7 @@ __all__ += [
     "read_table",
     "write_table",
     "read_parquet",
+    "run_rank_backtest",
     "write_parquet",
     "advanceDateByCalendar",
     "bizDatesList",

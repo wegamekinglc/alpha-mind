@@ -85,3 +85,22 @@ class TestComposer:
         comp_desc = composer.save()
         loaded_comp = Composer.load(comp_desc)
         self._assert_composer_equal(composer, loaded_comp)
+
+
+def test_label_cutoff_persistence():
+    model = XGBClassifier(features={"f1": "closePrice"})
+    universe = Universe("zz800")
+    baseline = Composer(model, DataMeta("1b", universe, 2)).save()
+    assert "label_cutoff" not in baseline["data_meta"]
+    assert Composer.load(baseline).data_meta.label_cutoff is None
+    from_null = Composer.load(
+        {**baseline, "data_meta": {**baseline["data_meta"], "label_cutoff": None}}
+    )
+    assert from_null.save() == baseline
+
+    for options in ({"pre_process": ["standardize"]}, {"post_process": ["standardize"]}):
+        strict = DataMeta("1b", universe, 2, label_cutoff="prior_session", **options)
+        assert DataMeta("1b", universe, 2, **options) != strict
+        assert strict.save()["label_cutoff"] == "prior_session"
+        assert DataMeta.load(strict.save()) == strict
+        assert Composer.load(Composer(model, strict).save()).data_meta == strict

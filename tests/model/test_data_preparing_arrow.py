@@ -2,11 +2,13 @@ import datetime as dt
 
 import numpy as np
 import pyarrow as pa
+import pytest
 
+from alphamind.api import fetch_train_phase
 from alphamind.data.arrow import column_values
 from alphamind.data.engines.sqlengine.constants import total_risk_factors
 from alphamind.data.engines.universe import Universe
-from alphamind.model.data_preparing import fetch_predict_phase, fetch_train_phase, prepare_data
+from alphamind.model.data_preparing import fetch_predict_phase, prepare_data
 
 
 class ArrowEngine:
@@ -91,3 +93,247 @@ def test_forward_fill_uses_calc_flow_without_duplicate_columns():
 
     assert result["dx"].to_pylist() == [0.1, 0.1, 0.3]
     assert result.column_names == table.column_names
+
+
+class LabelEngine:
+    def __init__(self, c_dx=0.5, c_feature=100.0):
+        sample_date = dt.datetime(2026, 1, 6, tzinfo=dt.timezone.utc)
+        keys = {"trade_date": [sample_date] * 7, "code": list("ABCDEFG")}
+        self.factors = pa.table({**keys, "x": [1, 3, c_feature, 200, 300, 400, 500]})
+        self.factors = self.factors.take([4, 3, 1, 6, 0, 2, 5])
+        self.labels = pa.table(
+            {
+                "trade_date": keys["trade_date"][:6],
+                "code": keys["code"][:6],
+                "dx": [0.125, 0.25, c_dx, 0.75, 0.75, np.nan],
+                "label_end_date": [
+                    sample_date.replace(day=day) if day else None for day in (7, 7, 9, 8, None, 7)
+                ],
+            }
+        ).take([2, 4, 0, 5, 1, 3])
+        risks = {name: [0.0] * 7 for name in total_risk_factors}
+        risks["BETA"] = [11.0, 23.0, 34.0, 45.0, 56.0, 67.0, 78.0]
+        self.risks = pa.table({**keys, **risks}).take([6, 1, 3, 5, 4, 2, 0])
+
+    def fetch_factor_range(self, universe, factors, dates):
+        return self.factors
+
+    def fetch_dx_return_range(self, universe, dates, horizon, *, include_label_end_date=False):
+        return self.labels if include_label_end_date else self.labels.drop(["label_end_date"])
+
+    def fetch_risk_model_range(self, universe, dates, risk_model):
+        return None, self.risks
+
+    def train(self, **options):
+        return fetch_train_phase(
+            self,
+            ["x"],
+            "2026-01-08",
+            "1b",
+            Universe("hs300"),
+            batch=options.pop("batch", 2),
+            label_cutoff="prior_session",
+            **options,
+        )
+
+
+@pytest.mark.parametrize("change", [{}, {"c_dx": 2.0}, {"c_feature": -100.0}])
+def test_label_cutoff_filters_before_preprocessing(change, monkeypatch, caplog):
+    raw_inputs, risk_inputs = [], []
+
+    def demean(values, groups):
+        raw_inputs.append(values.tolist())
+        return values - values.mean(axis=0)
+
+    def neutralize(risk, values, groups):
+        risk_inputs.append(risk.tolist())
+        return values
+
+    monkeypatch.setattr("alphamind.data.processing.neutralize", neutralize)
+    result = LabelEngine(**change).train(pre_process=[demean], neutralized_risk=["BETA"])
+    assert result["x_names"] == ["x"]
+    assert result["train"]["x"]["x"].to_pylist() == [-1.0, 1.0]
+    assert result["train"]["y"].tolist() == [[-0.0625], [0.0625]]
+    assert result["train"]["code"].tolist() == ["A", "B"]
+    assert raw_inputs == [[[1.0], [3.0]], [[0.125], [0.25]]]
+    assert risk_inputs == [[[11.0], [23.0]], [[11.0], [23.0]]]
+    cutoff_logs = [record.message for record in caplog.records if "label_cutoff" in record.message]
+    assert len(cutoff_logs) == 1
+    assert "immature=2" in cutoff_logs[0] and "missing_or_invalid=3" in cutoff_logs[0]
+
+
+def test_label_cutoff_uses_scheduled_slots_even_if_empty():
+    engine = LabelEngine()
+    row = engine.factors.slice(0, 1)
+    warm_day = pa.scalar(dt.datetime(2026, 1, 5, tzinfo=dt.timezone.utc))
+    for attr in ("factors", "labels", "risks"):
+        table = getattr(engine, attr)
+        warm_row = table.filter(pa.compute.equal(table["code"], "A")).set_column(
+            0, "trade_date", pa.repeat(warm_day, 1)
+        )
+        if attr == "labels":
+            warm_row = warm_row.set_column(3, "label_end_date", row["trade_date"])
+        setattr(engine, attr, pa.concat_tables([warm_row, table]))
+    assert engine.train(warm_start=1)["train"]["code"].tolist() == ["A", "B"]
+    engine.labels = engine.labels.slice(0, 1)
+    with pytest.raises(ValueError, match="No eligible samples.*2026-01-08"):
+        engine.train(warm_start=1)
+
+
+@pytest.mark.parametrize(
+    "attr,source", [("factors", "Factors"), ("labels", "Labels"), ("risks", "Risk exposures")]
+)
+@pytest.mark.parametrize("kind", ["duplicate", "null"])
+def test_label_cutoff_validates_keys_before_joins(attr, source, kind):
+    engine = LabelEngine()
+    table = getattr(engine, attr)
+    bad_row = table.slice(0, 1).set_column(
+        1, "code", pa.array([None if kind == "null" else "UNMATCHED"], type=pa.string())
+    )
+    extra = [bad_row, bad_row] if kind == "duplicate" else [bad_row]
+    setattr(engine, attr, pa.concat_tables([table, *extra]))
+    with pytest.raises(ValueError, match=rf"{source} for 2026-01-08.*{kind} key.*code"):
+        engine.train()
+
+
+@pytest.mark.parametrize("end_day", [5, 6])
+def test_label_cutoff_rejects_malformed_unmatched_label(end_day):
+    engine = LabelEngine()
+    bad_row = engine.labels.slice(0, 1).set_column(1, "code", pa.array(["UNMATCHED"]))
+    bad_row = bad_row.set_column(
+        3, "label_end_date", pa.array([dt.datetime(2026, 1, end_day, tzinfo=dt.timezone.utc)])
+    )
+    engine.labels = pa.concat_tables([engine.labels, bad_row])
+    with pytest.raises(ValueError, match="Malformed label_end_date.*2026-01-08.*UNMATCHED"):
+        engine.train()
+
+
+def test_label_cutoff_rejects_unsupported_targets_and_preserves_old_engine():
+    kwargs = {"ref_date": "2026-01-06", "frequency": "1b", "universe": Universe("hs300")}
+    legacy = fetch_train_phase(ArrowEngine(), ["x"], **kwargs)
+    default = fetch_train_phase(ArrowEngine(), ["x"], **kwargs, label_cutoff=None)
+    assert legacy["train"]["x"].equals(default["train"]["x"])
+    np.testing.assert_array_equal(legacy["train"]["y"], default["train"]["y"])
+    with pytest.raises(ValueError, match="Engine does not support label_end_date.*2026-01-06"):
+        fetch_train_phase(ArrowEngine(), ["x"], **kwargs, label_cutoff="prior_session")
+
+    engine = LabelEngine()
+    engine.labels = engine.labels.drop(["label_end_date"])
+    with pytest.raises(ValueError, match="Missing label_end_date.*2026-01-08"):
+        engine.train()
+    with pytest.raises(ValueError, match="Custom fit_target.*2026-01-08"):
+        engine.train(fit_target=["x"])
+    with pytest.raises(ValueError, match="Unknown label_cutoff"):
+        fetch_train_phase(engine, ["x"], **kwargs, label_cutoff="other")
+
+
+@pytest.mark.parametrize("batch", [0, True, 1.5])
+def test_label_cutoff_rejects_invalid_batch(batch):
+    with pytest.raises(ValueError, match="positive integer batch"):
+        LabelEngine().train(batch=batch)
+
+
+def test_label_cutoff_reaches_normal_composer_training(monkeypatch):
+    from alphamind.api import Composer, DataMeta, LinearRegression
+
+    monkeypatch.setattr("alphamind.model.composer.SqlEngine", lambda _: LabelEngine())
+    model = LinearRegression(features={"x": "x"}, fit_intercept=True)
+    meta = DataMeta("1b", Universe("hs300"), 2, label_cutoff="prior_session")
+    _, x, y = Composer(model, meta).train("2026-01-08")
+    assert x["x"].to_pylist() == [1.0, 3.0]
+    assert y.tolist() == [[0.125], [0.25]]
+
+
+def test_label_cutoff_preserves_backward_month_end_schedule():
+    engine = LabelEngine()
+    original_fetch = engine.fetch_factor_range
+    observed = []
+
+    def fetch(universe, factors, dates):
+        observed.extend(dates)
+        return original_fetch(universe, factors, dates)
+
+    engine.fetch_factor_range = fetch
+    sample = pa.scalar(dt.datetime(2026, 1, 27, tzinfo=dt.timezone.utc))
+    end = pa.scalar(dt.datetime(2026, 2, 27, tzinfo=dt.timezone.utc))
+    for name in ("factors", "labels", "risks"):
+        rows = getattr(engine, name)
+        rows = rows.set_column(0, "trade_date", pa.repeat(sample, rows.num_rows))
+        if name == "labels":
+            rows = rows.set_column(3, "label_end_date", pa.repeat(end, rows.num_rows))
+        setattr(engine, name, rows)
+    result = fetch_train_phase(
+        engine,
+        ["x"],
+        dt.datetime(2026, 3, 31, tzinfo=dt.timezone.utc),
+        "1m",
+        Universe("hs300"),
+        batch=2,
+        label_cutoff="prior_session",
+    )
+    assert observed == ["2026-01-27", "2026-02-27", "2026-03-31"]
+    assert result["train"]["code"].tolist() == ["A", "B", "C", "D", "E"]
+
+
+def test_label_cutoff_reaches_strategy_workers(monkeypatch):
+    from alphamind.api import DataMeta, LinearRegression
+    from alphamind.strategy.strategy import Strategy
+
+    class LocalDaskClient:
+        def map(self, worker, dates):
+            return [worker(day) for day in dates]
+
+        def gather(self, futures):
+            return futures
+
+    monkeypatch.setattr("alphamind.model.composer.SqlEngine", lambda _: LabelEngine())
+    monkeypatch.setattr("alphamind.strategy.strategy.SqlEngine", lambda _: None)
+    universe = Universe("hs300")
+    model = LinearRegression(features={"x": "x"}, fit_intercept=True)
+    meta = DataMeta("1b", universe, 2, label_cutoff="prior_session")
+    strategy = Strategy(
+        model, meta, universe, "2026-01-08", "2026-01-08", "1b", dask_client=LocalDaskClient()
+    )
+    day = dt.datetime(2026, 1, 8, tzinfo=dt.timezone.utc)
+    strategy.total_data = pa.table({"trade_date": [day]})
+    strategy.prepare_backtest_models()
+    np.testing.assert_allclose(
+        strategy.alpha_models[day].predict(pa.table({"x": [1.0, 3.0]})),
+        [0.125, 0.25],
+    )
+
+
+def test_label_cutoff_uses_actual_risk_when_factor_alias_matches(monkeypatch):
+    engine = LabelEngine()
+    engine.factors = engine.factors.rename_columns(["trade_date", "code", "BETA"])
+    exposures = []
+
+    def capture(risks, values, groups):
+        exposures.append(risks.tolist())
+        return values
+
+    monkeypatch.setattr("alphamind.data.processing.neutralize", capture)
+    result = fetch_train_phase(
+        engine,
+        {"BETA": "x"},
+        "2026-01-08",
+        "1b",
+        Universe("hs300"),
+        batch=2,
+        label_cutoff="prior_session",
+        neutralized_risk=["BETA"],
+    )["train"]
+    assert result["code"].tolist() == ["A", "B"]
+    assert result["x"]["BETA"].to_pylist() == [1.0, 3.0]
+    assert exposures == [[[11.0], [23.0]], [[11.0], [23.0]]]
+
+
+@pytest.mark.parametrize("day", [6, 7])
+def test_label_cutoff_rejects_non_midnight_end_date(day):
+    engine = LabelEngine()
+    end_dates = engine.labels["label_end_date"].to_pylist()
+    row = engine.labels["code"].to_pylist().index("A")
+    end_dates[row] = dt.datetime(2026, 1, day, 12, tzinfo=dt.timezone.utc)
+    engine.labels = engine.labels.set_column(3, "label_end_date", pa.array(end_dates))
+    with pytest.raises(ValueError, match="Malformed label_end_date.*2026-01-08"):
+        engine.train()

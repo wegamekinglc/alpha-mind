@@ -30,6 +30,23 @@ Verify the import:
 uv run python -c "import alphamind; print(alphamind.__version__)"
 ```
 
+## Backtest your own Parquet files
+
+Given a panel of decision-date scores and forward log returns plus an
+explicit schedule, run:
+
+```bash
+uv run alphamind backtest-parquet --panel panel.parquet \
+    --schedule schedule.parquet --top-n 2 --output rank-results
+```
+
+Use a new output path. The CLI's atomic publication requires Linux and a
+filesystem that supports the required operation. Use `run_rank_backtest`
+from Python to get the two Arrow tables on other supported platforms.
+See the [rank backtest guide](parquet-backtesting.md) for input and output
+details and the [two-period example](../examples/parquet_demo/README.md#backtest-your-own-ranked-panel)
+for sample files you can generate locally.
+
 ## Run the Parquet demo with one command
 
 ```bash

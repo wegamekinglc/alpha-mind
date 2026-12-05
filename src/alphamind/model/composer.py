@@ -7,7 +7,7 @@ Created on 2017-9-27
 
 import bisect
 import copy
-from typing import Iterable, Tuple
+from typing import Iterable, Literal, Optional, Tuple
 
 import numpy as np
 import pyarrow as pa
@@ -18,7 +18,11 @@ from alphamind.data.engines.universe import Universe, load_universe
 from alphamind.data.rank import rank
 from alphamind.data.standardize import standardize
 from alphamind.data.winsorize import winsorize_normal
-from alphamind.model.data_preparing import fetch_predict_phase, fetch_train_phase
+from alphamind.model.data_preparing import (
+    _validate_label_cutoff,
+    fetch_predict_phase,
+    fetch_train_phase,
+)
 from alphamind.model.linearmodel import ConstLinearModel
 from alphamind.model.loader import load_model
 from alphamind.model.modelbase import ModelBase
@@ -50,7 +54,11 @@ class DataMeta(object):
         post_process: Iterable[object] = None,
         warm_start: int = 0,
         data_source: str = None,
+        *,
+        label_cutoff: Optional[Literal["prior_session"]] = None,
     ):
+        _validate_label_cutoff(label_cutoff, batch)
+        self.label_cutoff = label_cutoff
         self.data_source = data_source
         self.freq = freq
         self.universe = universe
@@ -72,20 +80,24 @@ class DataMeta(object):
             and list_eq(self.pre_process, rhs.pre_process)
             and list_eq(self.post_process, rhs.post_process)
             and self.warm_start == rhs.warm_start
+            and self.label_cutoff == rhs.label_cutoff
         )
 
     def save(self) -> dict:
-        return dict(
+        payload = dict(
             freq=self.freq,
             universe=self.universe.save(),
             batch=self.batch,
             neutralized_risk=self.neutralized_risk,
             risk_model=self.risk_model,
             pre_process=[p.__name__ for p in self.pre_process] if self.pre_process else None,
-            post_process=[p.__name__ for p in self.post_process] if self.pre_process else None,
+            post_process=[p.__name__ for p in self.post_process] if self.post_process else None,
             warm_start=self.warm_start,
             data_source=self.data_source,
         )
+        if self.label_cutoff is not None:
+            payload["label_cutoff"] = self.label_cutoff
+        return payload
 
     @classmethod
     def load(cls, data_desc: dict):
@@ -109,6 +121,7 @@ class DataMeta(object):
             post_process=post_process,
             warm_start=warm_start,
             data_source=data_source,
+            label_cutoff=data_desc.get("label_cutoff"),
         )
 
     def fetch_train_data(self, ref_date, alpha_model: ModelBase):
@@ -125,6 +138,7 @@ class DataMeta(object):
             self.post_process,
             self.warm_start,
             fit_target=alpha_model.fit_target,
+            label_cutoff=self.label_cutoff,
         )
 
     def fetch_predict_data(self, ref_date: str, alpha_model: ModelBase):

@@ -66,6 +66,7 @@ Time-series and cross-sectional expressions require `trade_date` and the entity 
 - [Performance and risk attribution](docs/performance-attribution.md)
 - [Machine-learning models](docs/machine-learning.md)
 - [Strategy backtesting](docs/strategy-backtesting.md)
+- [Ranked backtesting with Parquet](docs/parquet-backtesting.md)
 - [Benchmarks](docs/benchmarks.md)
 - [Executable notebooks](notebooks/README.md)
 - [Development, testing, and coverage](docs/development.md)

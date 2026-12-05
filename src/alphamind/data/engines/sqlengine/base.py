@@ -107,27 +107,58 @@ class SqlEngineBase:
     def fetch_codes_range(self, universe, start_date=None, end_date=None, dates=None):
         return universe.query(self, start_date, end_date, dates)
 
-    def _forward_returns(self, data, horizon, offset):
+    @staticmethod
+    def _join_universe(data, members):
+        keys = ["trade_date", "code"]
+        code = data.schema.field("code")
+        member_code = members.schema.field("code")
+        if code.type == member_code.type or not all(
+            pa.types.is_signed_integer(field.type) for field in (code, member_code)
+        ):
+            return data.join(members, keys=keys, join_type="inner")
+
+        # Widen for matching so membership codes outside the source key range cannot alias.
+        common_type = max((code.type, member_code.type), key=lambda dtype: dtype.bit_width)
+        left = data.set_column(
+            data.schema.get_field_index("code"),
+            code.with_type(common_type),
+            pc.cast(data["code"], common_type),
+        )
+        right = members.set_column(
+            members.schema.get_field_index("code"),
+            member_code.with_type(common_type),
+            pc.cast(members["code"], common_type),
+        )
+        matched = left.join(right, keys=keys, join_type="inner")
+        return matched.set_column(
+            matched.schema.get_field_index("code"),
+            code,
+            pc.cast(matched["code"], code.type),
+        )
+
+    def _forward_returns(self, data, horizon, offset, *, include_label_end_date=False):
         table = as_arrow(data)
         first = offset + 1
         last = first + horizon
         scale = 100.0 if self.percent_returns else 1.0
+        frame = f"""PARTITION BY code ORDER BY trade_date
+                    ROWS BETWEEN {first} FOLLOWING AND {last} FOLLOWING"""
+        columns = ["trade_date", "code", "dx"]
+        end_date_sql = ""
+        if include_label_end_date:
+            end_date_sql = f", LAST_VALUE(trade_date) OVER ({frame}) AS label_end_date"
+            columns.append("label_end_date")
         query = f"""
             SELECT trade_date, code,
-                   SUM(LN(1 + "chgPct" / {scale})) OVER (
-                       PARTITION BY code ORDER BY trade_date
-                       ROWS BETWEEN {first} FOLLOWING AND {last} FOLLOWING
-                   ) AS dx,
-                   COUNT("chgPct") OVER (
-                       PARTITION BY code ORDER BY trade_date
-                       ROWS BETWEEN {first} FOLLOWING AND {last} FOLLOWING
-                   ) AS samples
+                   SUM(LN(1 + "chgPct" / {scale})) OVER ({frame}) AS dx,
+                   COUNT("chgPct") OVER ({frame}) AS samples
+                   {end_date_sql}
             FROM input
             ORDER BY trade_date, code
         """
         result = cf.compute(table, lambda input_table: input_table.sql(query))
         result = result.filter(pc.equal(result["samples"], horizon + 1))
-        return result.select(["trade_date", "code", "dx"])
+        return result.select(columns)
 
     def _subtract_benchmark(self, data, benchmark_data):
         benchmark = benchmark_data.select(["trade_date", "dx"]).rename_columns(
@@ -215,7 +246,11 @@ class SqlEngineBase:
         horizon=0,
         offset=0,
         benchmark=None,
+        *,
+        include_label_end_date=False,
     ):
+        if include_label_end_date and benchmark is not None:
+            raise ValueError("label_end_date is only available for absolute returns")
         if dates is not None:
             start_date, end_date = dates[0], dates[-1]
         universe_data = self.fetch_codes_range(universe, start_date, end_date, dates)
@@ -233,8 +268,10 @@ class SqlEngineBase:
             )
             .order_by(market.trade_date, market.code)
         )
-        result = self._forward_returns(self._read(query), horizon, offset)
-        result = result.join(universe_data, keys=["trade_date", "code"], join_type="inner")
+        result = self._forward_returns(
+            self._read(query), horizon, offset, include_label_end_date=include_label_end_date
+        )
+        result = self._join_universe(result, universe_data)
         if benchmark is not None:
             benchmark_data = self.fetch_dx_return_index_range(
                 benchmark, start_date, end_date, dates, horizon, offset
@@ -347,7 +384,7 @@ class SqlEngineBase:
                 as_arrow(external_data), keys=["trade_date", "code"], join_type="inner"
             )
         result = self._transformed_factors(transformer, data)
-        return result.join(universe_data, keys=["trade_date", "code"], join_type="inner")
+        return self._join_universe(result, universe_data)
 
     def fetch_factor_range_forward(
         self, universe, factors, start_date=None, end_date=None, dates=None
@@ -420,7 +457,7 @@ class SqlEngineBase:
             .distinct()
         )
         result = drop_nulls(self._read(query))
-        return result.join(universe_data, keys=["trade_date", "code"], join_type="inner")
+        return self._join_universe(result, universe_data)
 
     @staticmethod
     def _industry_matrix(data):
@@ -551,7 +588,7 @@ class SqlEngineBase:
             dates,
             excluded=excluded,
         )
-        exposure = exposure.join(universe_data, keys=["trade_date", "code"], join_type="inner")
+        exposure = self._join_universe(exposure, universe_data)
         if model_type is None:
             return covariance, exposure
         if model_type != "factor":
@@ -678,9 +715,7 @@ class SqlEngineBase:
             FROM input
         """
         result = cf.compute(data, lambda input_table: input_table.sql(query_sql))
-        return drop_nulls(result).join(
-            universe_data, keys=["trade_date", "code"], join_type="inner"
-        )
+        return self._join_universe(drop_nulls(result), universe_data)
 
     def fetch_data(
         self, ref_date, factors, codes, benchmark=None, risk_model="short", industry="sw"

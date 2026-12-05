@@ -187,3 +187,399 @@ def test_calculate_pos_falls_back_to_full_rebalance(strategy, monkeypatch):
     )
     assert result["weight"].to_pylist() == pytest.approx([0.4, 0.6])
     assert calls == [0.2, None]
+
+
+EPSILON = 1e-6
+
+
+def configured_strategy(monkeypatch, codes, benchmark_weights, exposures, *, scores=None):
+    days = [timestamp_scalar(dt.datetime(2026, 1, day)).as_py() for day in (5, 6, 7)]
+    days = days[: len(codes)]
+    monkeypatch.setattr(strategy_module, "SqlEngine", lambda _: None)
+    universe = Universe("hs300")
+    result = Strategy(
+        None, DataMeta("1b", universe, 1), universe, days[0].date(), days[-1].date(), "1b"
+    )
+    size = sum(map(len, codes))
+    result.total_data = pa.table(
+        {
+            "trade_date": [day for day, group in zip(days, codes) for _ in group],
+            "code": [code for group in codes for code in group],
+            "weight": benchmark_weights,
+            "BETA": exposures,
+            "total": [1.0] * size,
+            "industry_name": ["Bank"] * size,
+            "x": scores if scores is not None else [0.0] * size,
+            "dx": [0.01] * size,
+        }
+    )
+    result.risk_models = {day: SimpleNamespace(get_risk_profile=lambda _: {}) for day in days}
+    result.alpha_models = {day: FakeModel() for day in days}
+    result.index_return = pa.table({"trade_date": days, "dx": [0.0] * len(days)})
+    return result, days
+
+
+def turnover_settings(policy, cap, **kwargs):
+    from alphamind.portfolio.constraints import BoundaryType, create_box_bounds
+
+    bounds = create_box_bounds(["BETA", "total"], BoundaryType.ABSOLUTE, 0.0, 0.0)
+    if policy is not None:
+        kwargs["on_infeasible"] = policy
+    return RunningSetting(bounds=bounds, turn_over_target=cap, **kwargs)
+
+
+def current_weights(positions, day):
+    rows = positions.filter(pa.compute.equal(positions["trade_date"], day))
+    return dict(zip(rows["code"].to_pylist(), rows["weight"].to_pylist()))
+
+
+def test_turnover_policy_exhausted_exit_budget(monkeypatch):
+    strategy, days = configured_strategy(
+        monkeypatch,
+        ["AB", "BC"],
+        [0.5, 0.5, 0.25, 0.25],
+        [1.0, -1.0, 1.0, 1.0],
+        scores=[0.0, 0.0, 0.0, 1.0],
+    )
+    legacy = turnover_settings(None, 0.5)
+    _, legacy_positions = strategy.run(legacy)
+    assert current_weights(legacy_positions, days[1]) == pytest.approx(
+        {"B": 0.25, "C": 0.25}, abs=EPSILON, rel=0
+    )
+    _, positions, diagnostics = strategy.run(
+        turnover_settings("raise", 0.5), return_diagnostics=True
+    )
+    assert current_weights(positions, days[1]) == pytest.approx(
+        {"B": 0.5, "C": 0}, abs=EPSILON, rel=0
+    )
+    row = diagnostics.to_pylist()[1]
+    assert row["turn_over"] == pytest.approx(0.5, abs=EPSILON, rel=0)
+    assert row["turn_over_applied"] and not row["retried"] and not row["turn_over_precheck_failed"]
+
+
+def record_linear_solves(monkeypatch, outcomes=()):
+    from alphamind.portfolio import linearbuilder
+
+    lp, l1 = linearbuilder.LPOptimizer, linearbuilder.L1LPOptimizer
+    calls = []
+
+    def solve(optimizer, options, budget=None):
+        calls.append(dict(options, budget=budget))
+        outcome = outcomes[len(calls) - 1] if len(calls) <= len(outcomes) else None
+        if isinstance(outcome, Exception):
+            raise outcome
+        if outcome is not None:
+            status, weights = outcome
+            return SimpleNamespace(
+                status=lambda: status, x_value=lambda: np.asarray(weights), feval=lambda: 0.0
+            )
+        return optimizer(**options)
+
+    def uncapped(objective, cons_matrix, lbound, ubound):
+        return solve(
+            lp, dict(objective=objective, cons_matrix=cons_matrix, lbound=lbound, ubound=ubound)
+        )
+
+    def capped(**options):
+        return solve(l1, options, budget=options["target_turn_over"])
+
+    monkeypatch.setattr(linearbuilder, "LPOptimizer", uncapped)
+    monkeypatch.setattr(linearbuilder, "L1LPOptimizer", capped)
+    return calls
+
+
+@pytest.mark.parametrize(
+    "cap,net,forced,policy,budgets,turnover,solver_status,precheck",
+    [
+        (0.75, 1, True, "relax_turnover", [0.25, None], 1.0, None, False),
+        (0.5, 1, False, "raise", [0.0], None, "infeasible", False),
+        (0.5, 0.5, False, "raise", [0.0], 0.5, None, False),
+        (0.5 - 0.5 * EPSILON, 0.5, False, "raise", [0.0], 0.5, None, False),
+        (0.5 - 2 * EPSILON, 0.5, False, "raise", [], None, None, True),
+        (0.5 - 2 * EPSILON, 0.5, False, "relax_turnover", [None], 1.5, None, True),
+    ],
+)
+def test_turnover_policy_exit_cases(
+    monkeypatch, cap, net, forced, policy, budgets, turnover, solver_status, precheck
+):
+    strategy, days = configured_strategy(
+        monkeypatch,
+        ["AB", "BC"],
+        [0.5, 0.5, net / 2, net / 2],
+        [1.0, -1.0, 1.0, -1.0 if forced else 1.0],
+        scores=[0.0, 0.0, 0.0, 1.0],
+    )
+    calls = record_linear_solves(monkeypatch, [("optimal", [0.5, 0.5])])
+    setting = turnover_settings(policy, cap)
+    if turnover is None:
+        with pytest.raises(PortfolioBuilderException, match="2026-01-06.*infeasible") as error:
+            strategy.run(setting, return_diagnostics=True)
+        assert error.value.trade_date == days[1]
+        assert error.value.status == "infeasible"
+        assert error.value.solver_status == solver_status
+    else:
+        _, positions, diagnostics = strategy.run(setting, return_diagnostics=True)
+        row = diagnostics.to_pylist()[1]
+        retried = policy == "relax_turnover"
+        assert row["turn_over_limit"] == cap and row["turn_over_applied"]
+        assert row["retried"] is row["turn_over_relaxed"] is retried
+        assert row["turn_over_precheck_failed"] is precheck
+        assert row["turn_over"] == pytest.approx(turnover, abs=EPSILON, rel=0)
+        assert row["exit_turn_over"] == pytest.approx(0.5, abs=EPSILON, rel=0)
+        assert row["initial_status"] == ("infeasible" if retried else "optimal")
+        assert row["final_status"] == "optimal"
+        expected = {"B": 0.5, "C": net - 0.5} if turnover != 1.5 else {"B": 0.0, "C": 0.5}
+        assert current_weights(positions, days[1]) == pytest.approx(expected, abs=EPSILON, rel=0)
+    assert [call["budget"] for call in calls] == [None, *budgets]
+
+
+def test_turnover_policy_exact_exit_tolerance(monkeypatch):
+    strategy, _ = configured_strategy(
+        monkeypatch, ["AB", "BC"], [EPSILON, 0.5, 0.5, 0.0], [1.0, -1.0, 1.0, 1.0]
+    )
+    calls = record_linear_solves(
+        monkeypatch, [("optimal", [EPSILON, 0.5]), ("optimal", [0.5, 0.0])]
+    )
+    _, _, diagnostics = strategy.run(turnover_settings("raise", 0), return_diagnostics=True)
+    row = diagnostics.to_pylist()[1]
+    assert row["turn_over_limit"] == 0.0
+    assert row["turn_over"] == row["exit_turn_over"] == EPSILON
+    assert row["turn_over_applied"] and not row["turn_over_precheck_failed"]
+    assert [call["budget"] for call in calls] == [None, 0.0]
+
+
+@pytest.mark.parametrize("needs_movement", [False, True])
+def test_turnover_policy_zero_limit_with_same_universe(monkeypatch, needs_movement):
+    closing_weights = [0.6, 0.4] if needs_movement else [0.5, 0.5]
+    strategy, days = configured_strategy(
+        monkeypatch, ["AB", "AB"], [0.5, 0.5, *closing_weights], [0.2, 0.5] * 2
+    )
+    calls = record_linear_solves(monkeypatch)
+    if needs_movement:
+        with pytest.raises(PortfolioBuilderException, match="2026-01-06.*infeasible") as error:
+            strategy.run(turnover_settings("raise", 0))
+        assert error.value.trade_date == days[1]
+        assert error.value.status == error.value.solver_status == "infeasible"
+    else:
+        _, _, diagnostics = strategy.run(turnover_settings("raise", 0), return_diagnostics=True)
+        assert diagnostics["turn_over"][1].as_py() == pytest.approx(0, abs=EPSILON, rel=0)
+        assert diagnostics["turn_over_applied"].to_pylist() == [False, True]
+    assert [call["budget"] for call in calls] == [None, 0.0]
+
+
+def test_turnover_policy_real_retry_preserves_constraints_and_next_cap(monkeypatch):
+    strategy, days = configured_strategy(
+        monkeypatch, ["AB"] * 3, [0.5, 0.5, 0.6, 0.4, 0.6, 0.4], [0.2, 0.5] * 3
+    )
+    calls = record_linear_solves(monkeypatch)
+    with pytest.raises(PortfolioBuilderException, match="2026-01-06.*infeasible") as error:
+        strategy.run(turnover_settings("raise", 0.1))
+    assert error.value.trade_date == days[1]
+    assert error.value.status == error.value.solver_status == "infeasible"
+    assert [call["budget"] for call in calls] == [None, 0.1]
+    calls.clear()
+
+    settings = turnover_settings("relax_turnover", 0.1, lbound=0.3, ubound=0.7)
+    returns, positions, diagnostics = strategy.run(settings, return_diagnostics=True)
+    assert [call["budget"] for call in calls] == [None, 0.1, None, 0.1]
+    assert settings.executor.current_pos is None
+    assert diagnostics["trade_date"].to_pylist() == days
+    assert diagnostics["trade_date"].type == pa.timestamp("us", "UTC")
+    assert [field.name for field in diagnostics.schema if field.nullable] == ["turn_over_limit"]
+    assert diagnostics.column_names == [
+        "trade_date",
+        "initial_status",
+        "final_status",
+        "turn_over_limit",
+        "turn_over_applied",
+        "retried",
+        "turn_over_relaxed",
+        "turn_over",
+        "exit_turn_over",
+        "turn_over_precheck_failed",
+    ]
+    assert diagnostics["turn_over_limit"].to_pylist() == [0.1] * 3
+    assert diagnostics["turn_over_applied"].to_pylist() == [False, True, True]
+    assert diagnostics["initial_status"].to_pylist() == ["optimal", "infeasible", "optimal"]
+    assert diagnostics["final_status"].to_pylist() == ["optimal"] * 3
+    assert diagnostics["turn_over"].to_pylist() == pytest.approx(
+        [1.0, 0.2, 0.0], abs=EPSILON, rel=0
+    )
+    assert (
+        diagnostics["retried"].to_pylist()
+        == diagnostics["turn_over_relaxed"].to_pylist()
+        == [False, True, False]
+    )
+    for day, expected_exposure in zip(days, [0.35, 0.32, 0.32]):
+        weights = np.array([current_weights(positions, day)[code] for code in "AB"])
+        assert (weights >= 0.3 - EPSILON).all() and (weights <= 0.7 + EPSILON).all()
+        assert weights.sum() == pytest.approx(1.0, abs=EPSILON, rel=0)
+        assert weights @ [0.2, 0.5] == pytest.approx(expected_exposure, abs=EPSILON, rel=0)
+    no_diagnostics = strategy.run(settings)
+    assert len(no_diagnostics) == 2 and returns.equals(no_diagnostics[0])
+    order = [("trade_date", "ascending"), ("code", "ascending")]
+    assert positions.sort_by(order).equals(no_diagnostics[1].sort_by(order))
+
+
+@pytest.mark.parametrize("status", ["optimal", "optimal_inaccurate"])
+@pytest.mark.parametrize("active_eps,should_pass", [(0.25, True), (0.75, False)])
+def test_turnover_policy_applies_one_total_tolerance(monkeypatch, status, active_eps, should_pass):
+    strategy, days = configured_strategy(
+        monkeypatch, ["AB", "BC"], [0.5, 0.5, 0.25, 0.25], [1.0, -1.0, 1.0, 1.0]
+    )
+    movement = active_eps * EPSILON
+    candidate = [0.5 - movement / 2, movement / 2]
+    calls = record_linear_solves(monkeypatch, [("optimal", [0.5, 0.5]), (status, candidate)])
+    setting = turnover_settings("relax_turnover", 0.5 - 0.5 * EPSILON)
+    if should_pass:
+        _, _, diagnostics = strategy.run(setting, return_diagnostics=True)
+        assert diagnostics["turn_over"][1].as_py() == pytest.approx(
+            0.5 + movement, abs=1e-12, rel=0
+        )
+        assert diagnostics["final_status"][1].as_py() == status
+    else:
+        with pytest.raises(
+            PortfolioBuilderException, match="2026-01-06.*constraint_violation"
+        ) as error:
+            strategy.run(setting, return_diagnostics=True)
+        assert error.value.status == "constraint_violation"
+        assert error.value.trade_date == days[1] and error.value.solver_status == status
+    assert [call["budget"] for call in calls] == [None, 0.0]
+
+
+@pytest.mark.parametrize("status", ["optimal", "optimal_inaccurate"])
+@pytest.mark.parametrize(
+    "probe,delta,should_pass",
+    [
+        ("bound", 0.0, True),
+        ("bound", 0.5 * EPSILON, True),
+        ("bound", 2 * EPSILON, False),
+        ("exposure", 0.5 * EPSILON, True),
+        ("exposure", 2 * EPSILON, False),
+        ("non-finite", np.nan, False),
+    ],
+)
+def test_turnover_policy_rejects_solver_residuals(monkeypatch, status, probe, delta, should_pass):
+    from alphamind.portfolio.constraints import BoundaryType, create_box_bounds
+
+    strategy, days = configured_strategy(monkeypatch, ["AB"] * 2, [0.5, 0.5] * 2, [1000.0, 0.0] * 2)
+    if probe == "exposure":
+        bounds = create_box_bounds(["BETA"], BoundaryType.ABSOLUTE, 0, 0)
+        candidate = [0.5 + delta / 1000, 0.5]
+    else:
+        bounds = {}
+        candidate = [1.0 + delta, 0.5]
+    calls = record_linear_solves(monkeypatch, [("optimal", [0.5, 0.5]), (status, candidate)])
+    settings = RunningSetting(bounds=bounds, on_infeasible="relax_turnover", turn_over_target=2.0)
+    if should_pass:
+        _, _, diagnostics = strategy.run(settings, return_diagnostics=True)
+        assert diagnostics["final_status"].to_pylist() == ["optimal", status]
+        assert diagnostics["retried"].to_pylist() == [False, False]
+    else:
+        with pytest.raises(
+            PortfolioBuilderException, match="2026-01-06.*constraint_violation"
+        ) as error:
+            strategy.run(settings, return_diagnostics=True)
+        assert error.value.status == "constraint_violation"
+        assert error.value.trade_date == days[1]
+        assert error.value.solver_status == status
+    assert [call["budget"] for call in calls] == [None, 2.0]
+    np.testing.assert_array_equal(calls[-1]["lbound"], [0, 0])
+    np.testing.assert_array_equal(calls[-1]["ubound"], [1, 1])
+    if probe == "exposure":
+        np.testing.assert_array_equal(calls[-1]["cons_matrix"], [[1000, 0, 500, 500]])
+
+
+@pytest.mark.parametrize(
+    "statuses,expected_budgets,first_day",
+    [
+        (["infeasible", "unbounded"], [None, 0.1, None], False),
+        (["infeasible_inaccurate"], [None, 0.1], False),
+        (["unbounded"], [None, 0.1], False),
+        (["user_limit"], [None, 0.1], False),
+        (["infeasible"], [None], True),
+    ],
+)
+def test_turnover_policy_propagates_statuses(monkeypatch, statuses, expected_budgets, first_day):
+    strategy, days = configured_strategy(monkeypatch, ["AB"] * 2, [0.5] * 4, [0.2, 0.5] * 2)
+    outcomes = [("optimal", [0.5, 0.5])] if not first_day else []
+    outcomes.extend((status, None) for status in statuses)
+    calls = record_linear_solves(monkeypatch, outcomes)
+    day = days[0 if first_day else 1]
+    with pytest.raises(PortfolioBuilderException, match=f"{day.date()}.*{statuses[-1]}") as error:
+        strategy.run(turnover_settings("relax_turnover", 0.1))
+    assert error.value.status == error.value.solver_status == statuses[-1]
+    assert error.value.initial_status == statuses[0]
+    assert error.value.trade_date == day
+    assert [call["budget"] for call in calls] == expected_budgets
+
+
+@pytest.mark.parametrize("error_type", [ValueError, RuntimeError, PortfolioBuilderException])
+def test_turnover_policy_propagates_raised_exceptions(monkeypatch, error_type):
+    strategy, _ = configured_strategy(monkeypatch, ["AB"] * 2, [0.5] * 4, [0.2, 0.5] * 2)
+    underlying = error_type("injected optimizer exception")
+    calls = record_linear_solves(monkeypatch, [("optimal", [0.5, 0.5]), underlying])
+    with pytest.raises(error_type) as error:
+        strategy.run(turnover_settings("relax_turnover", 0.1))
+    assert error.value is underlying
+    assert [call["budget"] for call in calls] == [None, 0.1]
+
+
+@pytest.mark.parametrize("cap", [0.0, 0.1])
+def test_turnover_policy_legacy_diagnostics_record_actual_fallback(monkeypatch, cap):
+    strategy, _ = configured_strategy(
+        monkeypatch, ["AB", "BC"], [0.5, 0.5, 0.25, 0.25], [1.0, -1.0, 1.0, 1.0]
+    )
+    calls = record_linear_solves(
+        monkeypatch,
+        [("optimal", [0.5, 0.5]), ("unbounded", None), ("optimal_inaccurate", [0.2, 0.3])],
+    )
+    _, _, diagnostics = strategy.run(turnover_settings(None, cap), return_diagnostics=True)
+    assert [call["budget"] for call in calls] == [None, cap if cap else None, None]
+    row = diagnostics.to_pylist()[1]
+    assert row["initial_status"] == "unbounded" and row["final_status"] == "optimal_inaccurate"
+    assert row["turn_over_limit"] == cap and row["retried"]
+    assert row["turn_over_applied"] is row["turn_over_relaxed"] is bool(cap)
+    assert not row["turn_over_precheck_failed"]
+    assert row["exit_turn_over"] == 0.5
+    assert row["turn_over"] == pytest.approx(1.1, rel=0, abs=EPSILON)
+
+
+@pytest.mark.parametrize("cap", [-0.1, True, np.bool_(True), np.nan, np.inf, "0.1"])
+def test_turnover_policy_requires_nonnegative_finite_limit(cap):
+    with pytest.raises(ValueError, match="turn_over_target"):
+        RunningSetting(on_infeasible="raise", turn_over_target=cap)
+    assert (
+        RunningSetting(on_infeasible=None, turn_over_target=cap).more_opts["turn_over_target"]
+        is cap
+    )
+
+
+def test_turnover_policy_rejects_unsupported_strategy_before_loading(monkeypatch):
+    from alphamind.execution.thresholdexecutor import ThresholdExecutor
+
+    with pytest.raises(ValueError, match="on_infeasible"):
+        RunningSetting(on_infeasible="ignore")
+    strategy, _ = configured_strategy(monkeypatch, ["AB"], [0.5, 0.5], [0.2, 0.5])
+    strategy.total_data = None
+    monkeypatch.setattr(
+        strategy, "prepare_backtest_data", lambda: pytest.fail("unexpected data load")
+    )
+
+    seeded = RunningSetting(on_infeasible="raise")
+    seeded.executor.set_current(pa.table({"code": ["A"], "weight": [1.0]}))
+    other_executor = RunningSetting()
+    other_executor.executor = object.__new__(ThresholdExecutor)
+    other_method = RunningSetting(rebalance_method="rank", on_infeasible="raise")
+    for setting, diagnostic in [(seeded, False), (other_executor, True), (other_method, False)]:
+        with pytest.raises(ValueError, match="risk_neutral and an unseeded NaiveExecutor"):
+            strategy.run(setting, return_diagnostics=diagnostic)
+
+
+def test_turnover_policy_without_exposure_constraints_or_cap(monkeypatch):
+    strategy, _ = configured_strategy(monkeypatch, ["AB"] * 2, [0.5] * 4, [0.2, 0.5] * 2)
+    calls = record_linear_solves(monkeypatch)
+    _, _, diagnostics = strategy.run(RunningSetting(on_infeasible="raise"), return_diagnostics=True)
+    assert diagnostics["turn_over_limit"].to_pylist() == [None, None]
+    assert diagnostics["turn_over_applied"].to_pylist() == [False, False]
+    assert [call["budget"] for call in calls] == [None, None]

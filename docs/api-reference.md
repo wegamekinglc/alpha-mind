@@ -68,6 +68,10 @@ See [Factor expressions](factor-expressions.md) and [Data preprocessing](data-pr
 
 The `SqlEngine` query families include `fetch_codes*`, `fetch_factor*`, `fetch_dx_return*`, `fetch_industry*`, `fetch_risk_model*`, `fetch_benchmark*`, `fetch_trade_status*`, and `fetch_data*`.
 
+`fetch_dx_return_range(..., include_label_end_date=True)` adds the actual
+window end date for each absolute forward return. See
+[Forward return window end dates](databases.md#forward-return-window-end-dates).
+
 `ArrowSQLRepository` provides `create_all`, `read`, and `write`. See [Databases](databases.md) and [Universes](universes.md) for details.
 
 ## Factor and performance analysis
@@ -122,13 +126,27 @@ See [Executors](execution.md) for details.
 
 The common model interface is `fit(x, y)`, `predict(x)`, `score(x, y)`, and `ic(x, y)`. See [Machine learning](machine-learning.md) for details.
 
+`DataMeta(..., label_cutoff="prior_session")` and
+`fetch_train_phase(..., label_cutoff="prior_session")` opt in to
+[training with completed return labels](machine-learning.md#training-with-completed-return-labels).
+
 ## Strategies and utilities
 
 | Module | API |
 | --- | --- |
 | `alphamind.strategy.strategy` | `RunningSetting`, `Strategy` |
+| `alphamind.strategy`, `alphamind.api` | `run_rank_backtest(panel, schedule, *, top_n)` |
+| `alphamind.exceptions.exceptions` | `PortfolioBuilderException` |
 | `alphamind.benchmarks.runner` | `run_case`, `run_suite`, `WORKLOADS` |
-| `alphamind.bin.cli` | `main`, `initdb` |
+| `alphamind.bin.cli` | `main` with subcommands `initdb` and `backtest-parquet` |
 | `alphamind.utilities` | `alpha_logger`, `map_freq`, `encode`, `decode`, grouped numerical utilities |
 
-Command-line entry points are `alphamind` and `alphamind-benchmarks`. See [Strategy backtesting](strategy-backtesting.md) and [Benchmarks](benchmarks.md) for details.
+`RunningSetting(..., on_infeasible=...)` selects a turnover failure
+policy. `Strategy.run(setting, return_diagnostics=True)` returns
+`(returns, positions, diagnostics)` as Arrow tables. See
+[Strategy backtesting](strategy-backtesting.md#turnover-limits-and-solver-failure).
+
+Command-line entry points are `alphamind` and `alphamind-benchmarks`. See
+[Ranked backtesting with Parquet](parquet-backtesting.md) for the ranking API
+and `alphamind backtest-parquet`, and [Benchmarks](benchmarks.md)
+for scheduled performance checks.
