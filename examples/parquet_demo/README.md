@@ -31,7 +31,8 @@ The synthetic data contains 254 trading days and 3,000 securities. The three-day
 The `dx` label is the log return from each decision date's close to the next
 trading day's close. The last decision uses a separately seeded synthetic
 next-day return for its label; that extra day does not add a price or feature
-row to the research panel.
+row to the research panel. The demo's threshold-execution loop reports the
+weighted sum of those security log returns on each decision date.
 
 ## The 20 functional artifacts
 
@@ -83,6 +84,58 @@ assert counts.num_rows == 252
 assert set(counts["weight_count"].to_pylist()) == {500}
 assert attribution.num_rows == 1
 ```
+
+## Backtest your own ranked panel
+
+If your scores are already computed, supply a panel and a holding-period
+schedule. Run this example with the project's Python environment. The
+unsorted sample has a score tie at the first selection boundary, a missing
+return for an unselected security, and an explicit final period end.
+
+```python
+from datetime import date
+from math import isclose, log1p
+
+import pyarrow as pa
+
+from alphamind.data import write_parquet
+from alphamind.strategy import run_rank_backtest
+
+first = date(2026, 1, 5)
+second = date(2026, 1, 6)
+last_end = date(2026, 1, 8)
+panel = pa.table(
+    {
+        "trade_date": [second, first, first, second, first, second],
+        "code": ["000003", "000003", "000002", "000001", "000001", "000002"],
+        "score": [2.0, 1.0, 3.0, 0.0, 1.0, 3.0],
+        "dx": [log1p(0.04), None, log1p(-0.10), None, log1p(0.20), log1p(0.02)],
+    }
+)
+schedule = pa.table({"trade_date": [second, first], "period_end": [last_end, second]})
+
+returns, positions = run_rank_backtest(panel, schedule, top_n=2)
+assert positions["code"].to_pylist() == ["000001", "000002", "000002", "000003"]
+assert returns["turn_over"].to_pylist() == [1.0, 1.0]
+assert isclose(returns["return"][0].as_py(), log1p(0.05))
+assert returns["period_end"][-1].as_py().date() == last_end
+
+write_parquet(panel, "rank-example/panel.parquet")
+write_parquet(schedule, "rank-example/schedule.parquet")
+```
+
+On Linux with supported atomic publication, use the same inputs with
+the installed command:
+
+```bash
+uv run alphamind backtest-parquet --panel rank-example/panel.parquet \
+    --schedule rank-example/schedule.parquet --top-n 2 --output rank-example/results
+```
+
+Choose a new output directory on each run. The command publishes
+`returns.parquet` and `positions.parquet` together. For platform support,
+date rules, and the log-return calculation, see
+[Ranked backtesting with Parquet](../../docs/parquet-backtesting.md).
 
 ## Using your own Parquet data
 

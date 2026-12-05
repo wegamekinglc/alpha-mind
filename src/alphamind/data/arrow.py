@@ -55,18 +55,20 @@ def _normalize_temporal(table: pa.Table) -> pa.Table:
     return table
 
 
-def as_arrow(data: TableInput, schema: pa.Schema | None = None) -> pa.Table:
+def _as_table(data: TableInput) -> pa.Table:
+    if hasattr(data, "to_pyarrow"):
+        data = data.to_pyarrow()
     if isinstance(data, pa.Table):
-        table = data
-    elif isinstance(data, pa.RecordBatch):
-        table = pa.Table.from_batches([data])
-    elif isinstance(data, pa.RecordBatchReader):
-        table = data.read_all()
-    elif hasattr(data, "to_pyarrow"):
-        table = data.to_pyarrow()
-    else:
-        raise TypeError(f"Expected Arrow tabular data, got {type(data).__name__}")
+        return data
+    if isinstance(data, pa.RecordBatch):
+        return pa.Table.from_batches([data])
+    if isinstance(data, pa.RecordBatchReader):
+        return data.read_all()
+    raise TypeError(f"Expected Arrow tabular data, got {type(data).__name__}")
 
+
+def as_arrow(data: TableInput, schema: pa.Schema | None = None) -> pa.Table:
+    table = _as_table(data)
     if schema is not None:
         table = pa.Table.from_arrays(table.columns, schema=schema)
 
@@ -173,6 +175,18 @@ def drop_duplicates(table: pa.Table, keys: Sequence[str]) -> pa.Table:
     indices = grouped[f"{row_name}_min"]
     ordered = pc.take(indices, pc.sort_indices(indices))
     return table.take(ordered)
+
+
+def validate_unique_keys(table: pa.Table, keys: Sequence[str], source: str) -> None:
+    for key in keys:
+        if table[key].null_count:
+            raise ValueError(f"{source} has a null key in {key}")
+    key_columns = table.select(keys)
+    groups = key_columns.group_by(list(keys)).aggregate([([], "count_all")])
+    duplicates = groups.filter(pc.greater(groups["count_all"], 1))
+    if duplicates.num_rows:
+        duplicate = duplicates.select(keys).slice(0, 1).to_pylist()[0]
+        raise ValueError(f"{source} has a duplicate key {duplicate!r}")
 
 
 def timestamp_scalar(value) -> pa.Scalar:

@@ -1,11 +1,20 @@
 import copy
+from math import isfinite
+from numbers import Real
+from typing import Literal, Optional
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from alphamind.analysis.factoranalysis import er_portfolio_analysis
-from alphamind.data.arrow import align_values, as_arrow_array, column_values, to_numpy
+from alphamind.analysis.factoranalysis import _er_portfolio_analysis, er_portfolio_analysis
+from alphamind.data.arrow import (
+    align_values,
+    as_arrow_array,
+    column_values,
+    timestamp_scalar,
+    to_numpy,
+)
 from alphamind.data.calendar import advanceDateByCalendar, makeSchedule
 from alphamind.data.engines.sqlengine import SqlEngine, industry_styles, macro_styles, risk_styles
 from alphamind.data.processing import factor_processing
@@ -13,9 +22,44 @@ from alphamind.exceptions.exceptions import PortfolioBuilderException
 from alphamind.execution.naiveexecutor import NaiveExecutor
 from alphamind.model.composer import train_model
 from alphamind.portfolio.constraints import LinearConstraints
+from alphamind.portfolio.linearbuilder import _SUCCESS_STATUSES, _solve_linear
 from alphamind.utilities import alpha_logger, map_freq
 
 all_styles = risk_styles + industry_styles + macro_styles
+
+_TOLERANCE = 1e-6
+_DIAGNOSTICS_SCHEMA = pa.schema(
+    [
+        pa.field("trade_date", pa.timestamp("us", tz="UTC"), nullable=False),
+        pa.field("initial_status", pa.string(), nullable=False),
+        pa.field("final_status", pa.string(), nullable=False),
+        pa.field("turn_over_limit", pa.float64()),
+        pa.field("turn_over_applied", pa.bool_(), nullable=False),
+        pa.field("retried", pa.bool_(), nullable=False),
+        pa.field("turn_over_relaxed", pa.bool_(), nullable=False),
+        pa.field("turn_over", pa.float64(), nullable=False),
+        pa.field("exit_turn_over", pa.float64(), nullable=False),
+        pa.field("turn_over_precheck_failed", pa.bool_(), nullable=False),
+    ]
+)
+
+
+def _rebalance_error(day, status, initial_status, solver_status):
+    return PortfolioBuilderException(
+        f"Portfolio construction on {day.date()} failed with {status}",
+        status=status,
+        trade_date=day,
+        initial_status=initial_status,
+        solver_status=solver_status,
+    )
+
+
+def _within_bounds(values, lower, upper):
+    return (
+        np.isfinite(values).all()
+        and np.all(values >= lower - _TOLERANCE)
+        and np.all(values <= upper + _TOLERANCE)
+    )
 
 
 def _bound_values(codes, bounds, default):
@@ -35,14 +79,31 @@ class RunningSetting:
         weights_bandwidth=None,
         rebalance_method="risk_neutral",
         bounds=None,
+        *,
+        on_infeasible: Optional[Literal["raise", "relax_turnover"]] = None,
         **kwargs,
     ):
+        if on_infeasible not in (None, "raise", "relax_turnover"):
+            raise ValueError(f"Unknown on_infeasible policy: {on_infeasible!r}")
+        limit = kwargs.get("turn_over_target")
+        if on_infeasible is not None and limit is not None:
+            message = "turn_over_target must be a nonnegative finite real or None"
+            if isinstance(limit, bool) or not isinstance(limit, Real) or limit < 0:
+                raise ValueError(message)
+            try:
+                limit = float(limit)
+            except OverflowError as exc:
+                raise ValueError(message) from exc
+            if not isfinite(limit):
+                raise ValueError(message)
+            kwargs["turn_over_target"] = limit
+        self.on_infeasible = on_infeasible
         self.lbound = lbound
         self.ubound = ubound
         self.weights_bandwidth = weights_bandwidth
         self.executor = NaiveExecutor()
         self.rebalance_method = rebalance_method
-        self.bounds = bounds
+        self.bounds = {} if on_infeasible is not None and bounds is None else bounds
         self.more_opts = kwargs
 
 
@@ -158,7 +219,20 @@ class Strategy:
                 ubound = _bound_values(codes, ub, 1.0)
         return lbound, ubound
 
-    def run(self, running_setting):
+    def run(self, running_setting, *, return_diagnostics=False):
+        """Execute rebalances and optionally append a table of per-decision solver diagnostics."""
+        policy = running_setting.on_infeasible
+        report_rebalance = policy is not None or return_diagnostics
+        if report_rebalance and (
+            running_setting.rebalance_method != "risk_neutral"
+            or type(running_setting.executor) is not NaiveExecutor
+            or running_setting.executor.current_pos is not None
+        ):
+            raise ValueError(
+                "Explicit turnover policies and diagnostics require risk_neutral and an unseeded NaiveExecutor"
+            )
+        limit = running_setting.more_opts.get("turn_over_target")
+        diagnostics = []
         if self.total_data is None:
             self.prepare_backtest_data()
         if self.alpha_models is None:
@@ -170,7 +244,6 @@ class Strategy:
         dates = sorted(pc.unique(self.total_data["trade_date"]).to_pylist())
         for ref_date in dates:
             data = self.total_data.filter(pc.equal(self.total_data["trade_date"], ref_date))
-            risk_model = self.risk_models[ref_date]
             model = self.alpha_models[ref_date]
             codes = data["code"]
             if previous_pos is None:
@@ -197,22 +270,65 @@ class Strategy:
                 {name: new_factors[:, index] for index, name in enumerate(model.features)}
             )
             er = model.predict(factor_table).astype(float)
-            target_pos = self._calculate_pos(
-                running_setting,
-                er,
-                data,
-                constraints,
-                benchmark_w,
-                lbound,
-                ubound,
-                risk_model.get_risk_profile(codes),
-                current_position,
-            )
+            rebalance = None
+            if report_rebalance:
+                exit_turn_over = 0.0
+                if previous_pos is not None:
+                    exited = previous_pos.filter(
+                        pc.invert(pc.is_in(previous_pos["code"], value_set=codes))
+                    )
+                    exit_turn_over = pc.sum(pc.abs(exited["weight"])).as_py() or 0.0
+                rebalance = dict(
+                    trade_date=timestamp_scalar(ref_date).as_py(),
+                    turn_over_limit=limit,
+                    exit_turn_over=exit_turn_over,
+                    turn_over_precheck_failed=False,
+                    retried=False,
+                    turn_over_relaxed=False,
+                )
+            if policy is None:
+                target_pos = self._calculate_pos(
+                    running_setting,
+                    er,
+                    data,
+                    constraints,
+                    benchmark_w,
+                    lbound,
+                    ubound,
+                    self.risk_models[ref_date].get_risk_profile(codes),
+                    current_position,
+                    diagnostic=rebalance,
+                )
+            else:
+                target_pos = self._calculate_constrained_pos(
+                    policy,
+                    er,
+                    data,
+                    constraints,
+                    lbound,
+                    ubound,
+                    current_position,
+                    rebalance,
+                )
             target_pos = target_pos.append_column("code", codes)
             target_pos = target_pos.append_column(
                 "trade_date", pa.repeat(ref_date, target_pos.num_rows)
             )
             turn_over, executed_pos = executor.execute(target_pos=target_pos)
+            if (
+                policy is not None
+                and rebalance["turn_over_applied"]
+                and not rebalance["turn_over_relaxed"]
+                and turn_over > limit + _TOLERANCE
+            ):
+                raise _rebalance_error(
+                    rebalance["trade_date"],
+                    "constraint_violation",
+                    rebalance["initial_status"],
+                    rebalance["final_status"],
+                )
+            if return_diagnostics:
+                diagnostics.append(dict(rebalance, turn_over=turn_over))
             executed_weights = column_values(executed_pos, "weight")
             leverages.append(float(np.abs(executed_weights).sum()))
             ret = executed_weights @ (np.exp(column_values(data, "dx")) - 1.0)
@@ -254,7 +370,59 @@ class Strategy:
                 "excess_return": excess,
             }
         )
+        if return_diagnostics:
+            return (
+                ret_table,
+                positions,
+                pa.Table.from_pylist(diagnostics, schema=_DIAGNOSTICS_SCHEMA),
+            )
         return ret_table, positions
+
+    @staticmethod
+    def _calculate_constrained_pos(
+        policy, er, data, constraints, lbound, ubound, current, diagnostic
+    ):
+        limit = diagnostic["turn_over_limit"]
+        exit_cost = diagnostic["exit_turn_over"]
+        applied = current is not None and limit is not None
+        precheck_failed = applied and exit_cost > limit + _TOLERANCE
+        budget = max(0.0, limit - exit_cost) if applied else None
+        exposure = constraints.risk_exp
+        targets = constraints.risk_targets()
+
+        def solve(turnover_budget):
+            status, _, weights = _solve_linear(
+                er, lbound, ubound, exposure, targets, turnover_budget, current
+            )
+            return status, weights
+
+        if precheck_failed:
+            status, weights = "infeasible", None
+            solver_status = None
+        else:
+            status, weights = solve(budget)
+            solver_status = status
+        initial_status = status
+        retry = policy == "relax_turnover" and applied and status == "infeasible"
+        if retry:
+            status, weights = solve(None)
+            solver_status = status
+        day = diagnostic["trade_date"]
+        if status not in _SUCCESS_STATUSES:
+            raise _rebalance_error(day, status, initial_status, solver_status)
+        if weights is None or not (
+            _within_bounds(weights, lbound, ubound) and _within_bounds(weights @ exposure, *targets)
+        ):
+            raise _rebalance_error(day, "constraint_violation", initial_status, solver_status)
+        diagnostic.update(
+            initial_status=initial_status,
+            final_status=status,
+            turn_over_applied=applied,
+            turn_over_precheck_failed=precheck_failed,
+            retried=retry,
+            turn_over_relaxed=retry,
+        )
+        return pa.table({"weight": weights, "industry": data["industry_name"], "er": er.flatten()})
 
     def _calculate_pos(
         self,
@@ -267,6 +435,8 @@ class Strategy:
         ubound,
         risk_model,
         current_position,
+        *,
+        diagnostic=None,
     ):
         more_opts = running_setting.more_opts
         options = dict(
@@ -281,14 +451,34 @@ class Strategy:
             target_vol=more_opts.get("target_vol"),
             risk_model=risk_model,
         )
+        portfolio = er_portfolio_analysis if diagnostic is None else _er_portfolio_analysis
+        limit = more_opts.get("turn_over_target")
+        retry = False
         try:
-            target_pos, _ = er_portfolio_analysis(
-                er,
-                current_position=current_position,
-                turn_over_target=more_opts.get("turn_over_target"),
-                **options,
+            result = portfolio(
+                er, current_position=current_position, turn_over_target=limit, **options
             )
-        except PortfolioBuilderException:
+            initial_status = result[2] if diagnostic is not None else None
+        except PortfolioBuilderException as exc:
+            retry = True
+            initial_status = exc.status or str(exc)
             alpha_logger.warning("Not able to fit the constraints. Using full re-balance.")
-            target_pos, _ = er_portfolio_analysis(er, **options)
-        return target_pos
+            try:
+                result = portfolio(er, **options)
+            except PortfolioBuilderException as retry_error:
+                if diagnostic is None:
+                    raise
+                status = retry_error.status or str(retry_error)
+                raise _rebalance_error(
+                    diagnostic["trade_date"], status, initial_status, retry_error.solver_status
+                ) from retry_error
+        if diagnostic is not None:
+            applied = current_position is not None and bool(limit)
+            diagnostic.update(
+                initial_status=initial_status,
+                final_status=result[2],
+                turn_over_applied=applied,
+                retried=retry,
+                turn_over_relaxed=retry and applied,
+            )
+        return result[0]

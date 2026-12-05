@@ -76,6 +76,31 @@ def er_portfolio_analysis(
     method="risk_neutral",
     **kwargs,
 ) -> Tuple[pa.Table, Optional[pa.Table]]:
+    target, analysis, _ = _er_portfolio_analysis(
+        er,
+        industry,
+        dx_return,
+        constraints,
+        detail_analysis,
+        benchmark,
+        is_tradable,
+        method,
+        **kwargs,
+    )
+    return target, analysis
+
+
+def _er_portfolio_analysis(
+    er,
+    industry,
+    dx_return,
+    constraints=None,
+    detail_analysis=True,
+    benchmark=None,
+    is_tradable=None,
+    method="risk_neutral",
+    **kwargs,
+):
     er = er.flatten()
 
     def create_constraints(benchmark, **kwargs):
@@ -97,6 +122,7 @@ def er_portfolio_analysis(
         cons_exp = constraints.risk_exp
         return lbound, ubound, cons_exp, risk_lbound, risk_ubound
 
+    status = None
     if method == "risk_neutral":
         lbound, ubound, cons_exp, risk_lbound, risk_ubound = create_constraints(benchmark, **kwargs)
 
@@ -171,4 +197,4 @@ def er_portfolio_analysis(
         analysis = simple_settle(weights, dx_return, industry, benchmark)
     else:
         analysis = None
-    return pa.table({"weight": weights, "industry": industry, "er": er}), analysis
+    return pa.table({"weight": weights, "industry": industry, "er": er}), analysis, status

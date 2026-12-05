@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import bisect
-from typing import Iterable, Union
+from inspect import signature
+from numbers import Integral
+from typing import Iterable, Literal, Optional, Union
 
 import calc_flow as cf
 import numpy as np
@@ -15,6 +17,7 @@ from alphamind.data.arrow import (
     from_numpy,
     timestamp_scalar,
     to_numpy,
+    validate_unique_keys,
     with_column,
 )
 from alphamind.data.calendar import (
@@ -28,7 +31,7 @@ from alphamind.data.engines.sqlengine import SqlEngine, total_risk_factors
 from alphamind.data.engines.universe import Universe
 from alphamind.data.processing import factor_processing
 from alphamind.data.transformer import Transformer
-from alphamind.utilities import map_freq
+from alphamind.utilities import alpha_logger, map_freq
 
 
 def _ordered_input(table):
@@ -306,9 +309,7 @@ def fetch_data_package(
     }
 
 
-def _training_window(
-    engine, transformer, ref_date, frequency, universe, batch, warm_start, fit_target
-):
+def _training_dates(ref_date, frequency, batch, warm_start):
     period = Period(frequency)
     period = Period(length=-(warm_start + batch) * period.length(), units=period.units())
     start = advanceDateByCalendar("china.sse", ref_date, period, BizDayConventions.Following)
@@ -320,12 +321,184 @@ def _training_window(
         dateRule=BizDayConventions.Following,
         dateGenerationRule=DateGeneration.Backward,
     )
-    date_strings = [value.strftime("%Y-%m-%d") for value in dates]
+    return [value.strftime("%Y-%m-%d") for value in dates]
+
+
+def _training_window(
+    engine, transformer, ref_date, frequency, universe, batch, warm_start, fit_target
+):
+    date_strings = _training_dates(ref_date, frequency, batch, warm_start)
     factor_df = engine.fetch_factor_range(universe, factors=transformer, dates=date_strings)
     target_df = _fit_target(
         engine, universe, date_strings, fit_target, map_freq(frequency), frequency
     )
     return factor_df, target_df, date_strings
+
+
+def _validate_label_cutoff(label_cutoff, batch):
+    if label_cutoff not in (None, "prior_session"):
+        raise ValueError(f"Unknown label_cutoff: {label_cutoff!r}")
+    if label_cutoff is not None and (
+        isinstance(batch, bool) or not isinstance(batch, Integral) or batch <= 0
+    ):
+        raise ValueError("label_cutoff='prior_session' requires a positive integer batch")
+
+
+def _prior_session_dates(decision, frequency, batch, warm_start):
+    period = Period(frequency)
+    if period.length() <= 0:
+        raise ValueError(f"Training frequency must be positive for {decision}")
+    previous = Period(length=-period.length(), units=period.units())
+    convention = BizDayConventions.Preceding
+    day = advanceDateByCalendar("china.sse", decision, "0b", convention)
+    dates = [day.strftime("%Y-%m-%d")]
+    # Count backward from the decision anchor to retain each scheduled slot
+    # when month-end adjustment moves the dates earlier than the initial anchor.
+    for _ in range(batch + max(warm_start, 0) - (day.date() < decision)):
+        day = advanceDateByCalendar("china.sse", day, previous, convention)
+        dates.append(day.strftime("%Y-%m-%d"))
+    return dates[::-1]
+
+
+def _scheduled_rows(table, columns, dates, source):
+    missing = [name for name in columns if table.schema.get_field_index(name) < 0]
+    if missing:
+        raise ValueError(f"{source} requires exactly one of each column: {missing}")
+    try:
+        table = as_arrow(table.select(columns))
+        if table["trade_date"].null_count:
+            raise ValueError(f"{source} has a null key in trade_date")
+        table = table.filter(pc.is_in(table["trade_date"], value_set=dates))
+    except pa.ArrowException as exc:
+        raise ValueError(f"{source}: {exc}") from exc
+    validate_unique_keys(table, ["trade_date", "code"], source)
+    return table
+
+
+def _available_labels(factors, targets, ref, ref_date):
+    ends = targets["label_end_date"]
+    malformed = targets.filter(
+        pc.or_kleene(
+            pc.not_equal(ends, pc.floor_temporal(ends, unit="day")),
+            pc.less_equal(ends, targets["trade_date"]),
+        )
+    )
+    if malformed.num_rows:
+        label = (
+            malformed.select(["trade_date", "code", "label_end_date"]).slice(0, 1).to_pylist()[0]
+        )
+        raise ValueError(f"Malformed label_end_date for training on {ref_date}: {label!r}")
+    keys = ["trade_date", "code"]
+    labels = factors.select(keys).join(targets, keys=keys, join_type="left outer")
+    valid = pc.fill_null(
+        pc.and_kleene(
+            pc.is_finite(pc.cast(labels["dx"], pa.float64())), pc.is_valid(labels["label_end_date"])
+        ),
+        False,
+    )
+    known = labels.filter(valid)
+    eligible = known.filter(pc.less(known["label_end_date"], ref))
+    alpha_logger.info(
+        "Training on %s with label_cutoff=prior_session: missing_or_invalid=%d immature=%d",
+        ref_date,
+        labels.num_rows - known.num_rows,
+        known.num_rows - eligible.num_rows,
+    )
+    return eligible.drop(["label_end_date"])
+
+
+def _prior_session_training(
+    engine,
+    transformer,
+    ref_date,
+    frequency,
+    universe,
+    batch,
+    warm_start,
+    risk_model,
+    neutralized_risk,
+    pre_process,
+    post_process,
+):
+    decision = timestamp_scalar(ref_date).as_py().date()
+    ref = timestamp_scalar(decision)
+    dates = _prior_session_dates(decision, frequency, batch, warm_start)
+    sample_dates = [day for day in dates if day < decision.isoformat()][-batch:]
+    fetch_labels = getattr(engine, "fetch_dx_return_range", None)
+    options = dict(dates=dates, horizon=map_freq(frequency), include_label_end_date=True)
+    try:
+        signature(fetch_labels).bind(universe, **options)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Engine does not support label_end_date for training on {ref_date}"
+        ) from exc
+    try:
+        targets = fetch_labels(universe, **options)
+    except NotImplementedError as exc:
+        raise ValueError(
+            f"Engine does not support label_end_date for training on {ref_date}"
+        ) from exc
+    if "label_end_date" not in targets.column_names:
+        raise ValueError(f"Missing label_end_date for training on {ref_date}")
+
+    dates_array = pa.array([timestamp_scalar(day).value for day in sample_dates], type=ref.type)
+    keys = ["trade_date", "code"]
+    names = transformer.names
+    risk_names = list(neutralized_risk) if neutralized_risk is not None else []
+    risk_columns = sorted(set(total_risk_factors).difference(names).union(risk_names))
+    factors = _scheduled_rows(
+        engine.fetch_factor_range(universe, factors=transformer, dates=dates),
+        keys + names,
+        dates_array,
+        f"Factors for {ref_date}",
+    )
+    targets = _scheduled_rows(
+        targets,
+        keys + ["dx", "label_end_date"],
+        dates_array,
+        f"Labels for {ref_date}",
+    )
+    risks = _scheduled_rows(
+        engine.fetch_risk_model_range(universe, dates=sample_dates, risk_model=risk_model)[1],
+        keys + risk_columns,
+        dates_array,
+        f"Risk exposures for {ref_date}",
+    )
+    try:
+        labels = _available_labels(factors, targets, ref, ref_date)
+    except pa.ArrowException as exc:
+        raise ValueError(f"Invalid labels for training on {ref_date}: {exc}") from exc
+    risk_prefix = "__risk_"
+    while any(name.startswith(risk_prefix) for name in names):
+        risk_prefix = "_" + risk_prefix
+    exposure_columns = [risk_prefix + name for name in risk_columns]
+    label_column = "dx"
+    while label_column in names:
+        label_column = "_" + label_column
+    rows = (
+        factors.join(risks.rename_columns(keys + exposure_columns), keys=keys, join_type="inner")
+        .join(labels.rename_columns(keys + [label_column]), keys=keys, join_type="inner")
+        .sort_by([(key, "ascending") for key in keys])
+    )
+    x_values = to_numpy(rows, names, dtype=float)
+    risk_values = to_numpy(rows, exposure_columns, dtype=float)
+    usable = np.isfinite(x_values).all(axis=1) & np.isfinite(risk_values).all(axis=1)
+    if not usable.any():
+        raise ValueError(f"No eligible samples for training on {ref_date}")
+
+    neutralized_columns = [risk_columns.index(name) for name in risk_names]
+    risk_exp = risk_values[usable][:, neutralized_columns] if risk_names else None
+    processing = dict(pre_process=pre_process, risk_factors=risk_exp, post_process=post_process)
+    return {
+        "x_names": names,
+        "train": {
+            "x": from_numpy(factor_processing(x_values[usable], **processing), names),
+            "y": factor_processing(
+                to_numpy(rows, [label_column], dtype=float)[usable], **processing
+            ),
+            "code": column_values(rows, "code")[usable],
+        },
+    }
 
 
 def fetch_train_phase(
@@ -341,10 +514,31 @@ def fetch_train_phase(
     post_process=None,
     warm_start=0,
     fit_target=None,
+    *,
+    label_cutoff: Optional[Literal["prior_session"]] = None,
 ) -> dict:
+    _validate_label_cutoff(label_cutoff, batch)
+    if label_cutoff is not None and fit_target is not None:
+        raise ValueError(
+            f"Custom fit_target is unsupported with label_cutoff for training on {ref_date}"
+        )
     transformer = (
         alpha_factors if isinstance(alpha_factors, Transformer) else Transformer(alpha_factors)
     )
+    if label_cutoff is not None:
+        return _prior_session_training(
+            engine,
+            transformer,
+            ref_date,
+            frequency,
+            universe,
+            int(batch),
+            warm_start,
+            risk_model,
+            neutralized_risk,
+            pre_process,
+            post_process,
+        )
     factor_df, target_df, date_strings = _training_window(
         engine, transformer, ref_date, frequency, universe, batch, warm_start, fit_target
     )

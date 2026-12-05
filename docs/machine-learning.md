@@ -102,6 +102,65 @@ Supply a `DataMeta` instance for SQL-backed calls that fetch their own inputs. I
 
 These interfaces depend on the database data model. Pure Parquet workflows can filter dates directly with Arrow and pass tables to `fit` or `train_model`, as demonstrated by the demo.
 
+### Training with completed return labels
+
+Set `label_cutoff="prior_session"` on `DataMeta` to use completed labels when
+`train_model`, `Composer`, or `Strategy` fetches training data. Direct callers
+can pass the same keyword to `fetch_train_phase`.
+
+```python
+from alphamind.data.engines.universe import Universe
+from alphamind.model.composer import DataMeta
+
+training = DataMeta(
+    freq="5b",
+    universe=Universe("hs300"),
+    batch=4,
+    warm_start=2,
+    label_cutoff="prior_session",
+)
+assert DataMeta.load(training.save()).label_cutoff == "prior_session"
+```
+
+Set `data_source` to the SQL URI before using this configuration to fetch data.
+Use the built-in absolute forward log return as the label (`fit_target=None`).
+The [SQL return query](databases.md#forward-return-window-end-dates) identifies
+`label_end_date` from the last actual market observation used for each security's
+label. Fetched training labels use the return horizon associated with `freq`
+and an offset of zero. The cutoff keeps finite labels whose end date is strictly
+before the decision date `ref_date`. Labels ending on that date are excluded.
+Callers supply point-in-time features and exposures.
+
+`batch` must be a positive integer. The window contains the last `batch`
+scheduled sample dates strictly before `ref_date` on the SSE calendar, based on
+the configured frequency. Dates with no eligible rows still occupy a slot.
+`warm_start` supplies earlier history for factor expressions.
+
+Within the sample window, factors, labels, and exposures must each have unique,
+non-null `(trade_date, code)` keys. They can arrive in different row orders.
+Training aligns the tables, filters labels and unusable feature or exposure
+rows, then runs preprocessing and neutralization. The training log counts
+missing or invalid labels separately from labels that have yet to mature.
+The result has `x_names` and a `train` dictionary with `x` (an Arrow feature
+table), `y` (a NumPy array of shape `(n, 1)`), and `code` (a one-dimensional
+NumPy array). All three share ascending `(trade_date, code)` row order.
+
+An unsupported engine, a missing end-date column, an end date on or before its
+sample date, invalid keys, a custom fit target, or an empty eligible window
+raises `ValueError`. The cutoff applies to fetched training inputs. Explicit
+training arrays, fixed-weight models, prediction, and `fetch_data_package`
+follow their own data paths.
+
+#### Configuration compatibility
+
+`label_cutoff=None` uses the historical training path. An absent or JSON
+`null` key loads as `None`, and `DataMeta.save()` omits the key at that default.
+An enabled cutoff is stored under `data_meta` when saving a `Composer`.
+Upgrade readers before sharing enabled configurations, since older readers
+ignore the cutoff and train using the historical path. The current serializer
+saves `post_process` independently of `pre_process`. A postprocessor omitted
+from an older saved configuration must be supplied again.
+
 ## Saving and loading
 
 ```python

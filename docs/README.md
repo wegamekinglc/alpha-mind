@@ -30,6 +30,7 @@ The [Notebook index](../notebooks/README.md) contains 27 executable topical exam
 
 - [Machine learning and model persistence](machine-learning.md)
 - [Strategy backtesting](strategy-backtesting.md)
+- [Ranked backtesting with Parquet](parquet-backtesting.md)
 - [Benchmarks and scheduled jobs](benchmarks.md)
 
 ## Project maintenance
