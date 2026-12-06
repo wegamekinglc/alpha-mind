@@ -180,7 +180,12 @@ class NormalWinsorizer(object):
                 res = mask_values_2d(x, self.mean[index], self.std[index], self.num_stds)
             else:
                 res = interp_values_2d(
-                    x, groups, self.mean[index], self.std[index], self.num_stds, self.interval
+                    x,
+                    group_mapping(groups),
+                    self.mean[index],
+                    self.std[index],
+                    self.num_stds,
+                    self.interval,
                 )
         else:
             if self.method == "flat":

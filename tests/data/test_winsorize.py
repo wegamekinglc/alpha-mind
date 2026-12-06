@@ -4,6 +4,9 @@ Created on 2017-4-25
 @author: cheng.li
 """
 
+import subprocess
+import sys
+
 import numpy as np
 
 from alphamind.data.winsorize import NormalWinsorizer, winsorize_normal
@@ -116,3 +119,21 @@ class TestWinsorize:
             np.testing.assert_array_almost_equal(col_data, calculated_col)
             calculated_col = calc_winsorized2[:, i]
             np.testing.assert_array_almost_equal(col_data, calculated_col)
+
+
+def test_normal_winsorizer_interp_supports_noncontiguous_group_labels():
+    code = """
+import numpy as np
+from alphamind.data.winsorize import NormalWinsorizer, winsorize_normal
+values = np.array([[1.0], [3.0], [20.0], [10.0], [14.0], [40.0]])
+groups = np.array([10, 10, 10, 20, 20, 20])
+model = NormalWinsorizer(num_stds=1, method='interp')
+model.fit(values, groups)
+expected = winsorize_normal(values, num_stds=1, groups=groups, method='interp')
+np.testing.assert_allclose(model.transform(values, groups), expected)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=30
+    )
+
+    assert result.returncode == 0, result.stderr

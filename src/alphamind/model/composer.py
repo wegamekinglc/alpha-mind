@@ -256,6 +256,8 @@ class Composer:
             self.is_updated = True
 
         latest_index = bisect.bisect_left(sorted_keys, ref_date) - 1
+        if latest_index < 0:
+            raise ValueError(f"No model trained strictly before {ref_date}")
         return self.models[sorted_keys[latest_index]]
 
     def __getitem__(self, ref_date) -> ModelBase:

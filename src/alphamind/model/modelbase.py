@@ -135,11 +135,12 @@ def create_model_base(party_name=None):
                         "3rd party lib name ({0}) is not recognized".format(cls._lib_name)
                     )
 
-                if Version(current_version) < Version(model_desc[cls._lib_name + "_version"]):
+                model_version = model_desc[cls._lib_name + "_version"]
+                if Version(current_version) < Version(model_version):
                     alpha_logger.warning(
                         "Current {2} version {0} is lower than the model version {1}. "
                         "Loaded model may work incorrectly.".format(
-                            sklearn_version, model_desc[cls._lib_name], cls._lib_name
+                            current_version, model_version, cls._lib_name
                         )
                     )
                 return obj_layout

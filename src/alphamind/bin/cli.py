@@ -15,7 +15,7 @@ from collections import namedtuple
 from pathlib import Path
 
 import pyarrow.parquet as pq
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, make_url
 
 from alphamind.data.arrow import write_parquet
 from alphamind.data.dbmodel import models
@@ -24,7 +24,7 @@ from alphamind.utilities import alpha_logger
 
 
 def initdb(args):
-    alpha_logger.info("DB: " + args.url)
+    alpha_logger.info("DB: " + make_url(args.url).render_as_string(hide_password=True))
     engine = create_engine(args.url)
     models.Base.metadata.create_all(engine)
     alpha_logger.info("DB: initialization finished.")

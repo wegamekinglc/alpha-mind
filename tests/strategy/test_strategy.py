@@ -9,6 +9,8 @@ import alphamind.strategy.strategy as strategy_module
 from alphamind.data.arrow import timestamp_scalar
 from alphamind.data.engines.universe import Universe
 from alphamind.exceptions.exceptions import PortfolioBuilderException
+from alphamind.execution.pipeline import ExecutionPipeline
+from alphamind.execution.targetvolexecutor import TargetVolExecutor
 from alphamind.model.composer import DataMeta
 from alphamind.strategy.strategy import RunningSetting, Strategy
 
@@ -132,6 +134,26 @@ def test_strategy_run_returns_arrow_performance_and_positions(strategy):
     assert returns["leverage"].to_pylist() == [0.0, 1.0, 1.0]
     np.testing.assert_allclose(returns["turn_over"].to_pylist()[1:], [1.0, 4.0 / 21.0])
     assert "benchmark_weight" in positions.column_names
+
+
+class VisibleTargetVol(TargetVolExecutor):
+    def __deepcopy__(self, memo):
+        return self
+
+
+@pytest.mark.parametrize("use_pipeline", [False, True])
+def test_strategy_updates_executor_lifecycle(strategy, use_pipeline):
+    target_vol = VisibleTargetVol(window=2, target_vol=0.01)
+    setting = RunningSetting(bounds={}, lbound=0.0, ubound=1.0)
+    setting.executor = ExecutionPipeline([target_vol]) if use_pipeline else target_vol
+
+    returns, _ = strategy.run(setting)
+
+    assert len(target_vol.returns) == 2
+    assert len(target_vol.leverages) == 2
+    np.testing.assert_allclose(
+        target_vol.returns, np.expm1(returns["returns"].to_numpy(zero_copy_only=False)[1:])
+    )
 
 
 def test_create_lower_and_upper_bounds():

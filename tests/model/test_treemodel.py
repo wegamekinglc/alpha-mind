@@ -119,3 +119,22 @@ class TestTreeModel:
             model.predict(self.sample_x), new_model.predict(self.sample_x)
         )
         np.testing.assert_array_almost_equal(model.importances, new_model.importances)
+
+    def test_xgb_trainer_passes_early_stopping_rounds(self, monkeypatch):
+        calls = []
+
+        def train(**kwargs):
+            calls.append(kwargs)
+            return object()
+
+        monkeypatch.setattr("alphamind.model.treemodel.xgb.train", train)
+        model = XGBTrainer(
+            features=self.features,
+            eval_sample=0.2,
+            early_stopping_rounds=7,
+        )
+
+        model.fit(self.x, self.y)
+
+        assert len(calls) == 1
+        assert calls[0]["early_stopping_rounds"] == 7

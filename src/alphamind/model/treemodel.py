@@ -154,6 +154,7 @@ class XGBTrainer(create_model_base("xgboost")):
                 dtrain=d_train,
                 num_boost_round=self.num_boost_round,
                 evals=[(d_eval, "eval")],
+                early_stopping_rounds=self.early_stopping_rounds,
                 verbose_eval=False,
                 **self.kwargs,
             )

@@ -103,6 +103,8 @@ the client.
 
 For ranked construction, call `er_portfolio_analysis` directly with `use_rank`. The strategy does not forward this parameter. Mean-variance and target-volatility methods use the factor risk model fetched through `DataMeta.risk_model`.
 
+`Strategy.run` accepts individual executors and `ExecutionPipeline`. It synchronizes current holdings and forwards each realized simple portfolio return to the executor's `update` method, allowing return-window executors such as `TargetVolExecutor` to update their state.
+
 ### Turnover limits and solver failure
 
 Explicit policies and diagnostics require `rebalance_method="risk_neutral"`

@@ -4,6 +4,10 @@ Created on 2018-2-9
 @author: cheng.li
 """
 
+import numpy as np
+import pyarrow as pa
+import pytest
+
 from alphamind.data.engines.universe import Universe
 from alphamind.model.composer import Composer, DataMeta
 from alphamind.model.treemodel import XGBClassifier
@@ -104,3 +108,35 @@ def test_label_cutoff_persistence():
         assert strict.save()["label_cutoff"] == "prior_session"
         assert DataMeta.load(strict.save()) == strict
         assert Composer.load(Composer(model, strict).save()).data_meta == strict
+
+
+class TaggedModel:
+    def __init__(self, tag):
+        self.tag = tag
+
+    def predict(self, table):
+        return np.full(table.num_rows, self.tag, dtype=float)
+
+
+@pytest.mark.parametrize("ref_date", ["2026-01-14", "2026-01-15"])
+def test_composer_rejects_evaluation_without_a_prior_model(ref_date):
+    composer = Composer(alpha_model=None, data_meta=None)
+    composer.models = {
+        "2026-01-15": TaggedModel(15),
+        "2026-01-16": TaggedModel(16),
+    }
+
+    with pytest.raises(ValueError, match="strictly before"):
+        composer.predict(ref_date, x=pa.table({"x": [1.0]}))
+
+
+def test_composer_uses_latest_strictly_prior_model():
+    composer = Composer(alpha_model=None, data_meta=None)
+    composer.models = {
+        "2026-01-15": TaggedModel(15),
+        "2026-01-16": TaggedModel(16),
+    }
+
+    predictions, _ = composer.predict("2026-01-16", x=pa.table({"x": [1.0]}))
+
+    assert predictions["prediction"].to_pylist() == [15.0]

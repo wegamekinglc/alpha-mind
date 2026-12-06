@@ -302,10 +302,14 @@ def array_index(array, items):
     res = np.zeros(to_look_length, dtype=array.dtype)
 
     for i in range(to_look_length):
+        found = False
         for j in range(arr_length):
             if items[i] == array[j]:
                 res[i] = j
+                found = True
                 break
+        if not found:
+            raise ValueError("group label not found in fitted labels")
     return res
 
 

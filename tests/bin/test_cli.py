@@ -1,3 +1,4 @@
+import logging
 import math
 import shutil
 import subprocess
@@ -29,6 +30,23 @@ def test_initdb_creates_complete_schema(tmp_path):
     assert models.Market.__tablename__ in tables
     assert models.FactorMaster.__tablename__ in tables
     assert models.RiskExposure.__tablename__ in tables
+
+
+def test_initdb_redacts_database_password(monkeypatch, caplog):
+    from alphamind.bin import cli
+
+    url = "postgresql+psycopg2://alpha:secret@localhost/alpha"
+    engine = object()
+    created = []
+    monkeypatch.setattr(cli, "create_engine", lambda actual: engine)
+    monkeypatch.setattr(cli.models.Base.metadata, "create_all", created.append)
+
+    with caplog.at_level(logging.INFO, logger="ALPHA_MIND"):
+        main(["initdb", "--url", url])
+
+    assert created == [engine]
+    assert "secret" not in caplog.text
+    assert "postgresql+psycopg2://alpha:***@localhost/alpha" in caplog.text
 
 
 @pytest.fixture

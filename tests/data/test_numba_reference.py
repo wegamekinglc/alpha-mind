@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from alphamind.data.neutralize import (
     ls_explain,
@@ -8,6 +9,7 @@ from alphamind.data.neutralize import (
     neutralize,
 )
 from alphamind.data.rank import percentile, rank
+from alphamind.data.standardize import Standardizer
 from alphamind.data.winsorize import (
     NormalWinsorizer,
     interp_values_1d,
@@ -16,6 +18,15 @@ from alphamind.data.winsorize import (
     mask_values_2d,
     winsorize_normal,
 )
+
+
+def test_stateful_transforms_reject_unseen_group_labels():
+    values = np.array([[1.0], [3.0], [10.0], [14.0]])
+    groups = np.array([10, 10, 20, 20])
+    for processor in (Standardizer(), NormalWinsorizer()):
+        processor.fit(values, groups)
+        with pytest.raises(ValueError, match="not found"):
+            processor.transform(np.array([[4.0]]), np.array([30]))
 
 
 def test_winsorize_python_and_jit_kernels_match():
