@@ -20,6 +20,7 @@ from alphamind.data.engines.sqlengine import SqlEngine, industry_styles, macro_s
 from alphamind.data.processing import factor_processing
 from alphamind.exceptions.exceptions import PortfolioBuilderException
 from alphamind.execution.naiveexecutor import NaiveExecutor
+from alphamind.execution.pipeline import ExecutionPipeline
 from alphamind.model.composer import train_model
 from alphamind.portfolio.constraints import LinearConstraints
 from alphamind.portfolio.linearbuilder import _SUCCESS_STATUSES, _solve_linear
@@ -333,7 +334,9 @@ class Strategy:
             leverages.append(float(np.abs(executed_weights).sum()))
             ret = executed_weights @ (np.exp(column_values(data, "dx")) - 1.0)
             rets.append(np.log(1.0 + ret))
-            executor.set_current(executed_pos)
+            if not isinstance(executor, ExecutionPipeline):
+                executor.set_current(executed_pos)
+            executor.update(data_dict={"return": ret})
             turn_overs.append(turn_over)
             positions.append(executed_pos)
             previous_pos = executed_pos
