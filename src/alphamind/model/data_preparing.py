@@ -612,13 +612,11 @@ def fetch_predict_phase(
         )[1]
         used = sorted(set(neutralized_risk).difference(transformer.names))
         risk_df = drop_nulls(risk_df.select(keys + used))
-        train_x = factor_df.join(risk_df, keys=keys, join_type="inner")
-        train_x = train_x.join(target_df, keys=keys, join_type="left outer")
-        risk_exp = to_numpy(train_x, neutralized_risk, dtype=float)
-    else:
-        train_x = factor_df.join(target_df, keys=keys, join_type="left outer")
-        risk_exp = None
+        factor_df = factor_df.join(risk_df, keys=keys, join_type="inner")
+    train_x = factor_df.join(target_df, keys=keys, join_type="left outer")
     train_x = drop_nulls(train_x, [name for name in train_x.column_names if name != "dx"])
+    train_x = train_x.sort_by([("trade_date", "ascending")])
+    risk_exp = to_numpy(train_x, neutralized_risk, dtype=float) if neutralized_risk else None
     x_values = to_numpy(train_x, transformer.names, dtype=float)
     y_values = to_numpy(train_x, ["dx"], dtype=float)
     date_label = pc.cast(train_x["trade_date"], pa.int64()).to_numpy(zero_copy_only=False)

@@ -4,11 +4,11 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
-from alphamind.api import fetch_train_phase
+from alphamind.api import fetch_predict_phase, fetch_train_phase
 from alphamind.data.arrow import column_values
 from alphamind.data.engines.sqlengine.constants import total_risk_factors
 from alphamind.data.engines.universe import Universe
-from alphamind.model.data_preparing import fetch_predict_phase, prepare_data
+from alphamind.model.data_preparing import prepare_data
 
 
 class ArrowEngine:
@@ -72,6 +72,41 @@ def test_train_and_predict_phase_return_arrow():
     assert isinstance(predict["predict"]["x"], pa.Table)
     assert column_values(predict["predict"]["x"], "x").tolist() == [2.0, 4.0]
     assert predict["predict"]["code"].tolist() == ["000001", "000002"]
+
+
+@pytest.mark.parametrize("factor_order", [[0, 1, 2, 3], [0, 1, 3, 2]], ids=["original", "swapped"])
+@pytest.mark.parametrize(
+    "risks, expected_by_code",
+    [
+        (None, {"000001": (2.0, 0.03), "000002": (4.0, 0.04)}),
+        (["BETA"], {"000001": (2.0, 0.03), "000002": (0.0, 0.0)}),
+    ],
+    ids=["plain", "neutralized"],
+)
+def test_predict_phase_keeps_reference_date_when_a_prior_label_is_missing(
+    risks, expected_by_code, factor_order
+):
+    class MissingLabelEngine(ArrowEngine):
+        def fetch_factor_range(self, universe, factors, dates=None):
+            return super().fetch_factor_range(universe, factors, dates).take(factor_order)
+
+        def fetch_dx_return_range(self, universe, dates=None, horizon=0):
+            return super().fetch_dx_return_range(universe, dates, horizon).slice(1)
+
+        def fetch_risk_model_range(self, universe, dates=None, risk_model="short"):
+            return None, pa.table({**self.keys, "BETA": [1.0, 0.0, 0.0, 1.0]})
+
+    result = fetch_predict_phase(
+        MissingLabelEngine(), ["x"], "2026-01-06", "1b", Universe("hs300"), neutralized_risk=risks
+    )["predict"]
+
+    codes = result["code"].tolist()
+    factors = result["x"]["x"].to_pylist()
+    returns = result["y"]
+    assert len(codes) == len(factors) == len(returns) == len(expected_by_code)
+    assert set(codes) == set(expected_by_code)
+    for code, factor, label in zip(codes, factors, returns):
+        assert (factor, label) == pytest.approx(expected_by_code[code])
 
 
 def test_forward_fill_uses_calc_flow_without_duplicate_columns():
