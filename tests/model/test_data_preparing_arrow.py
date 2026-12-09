@@ -2,9 +2,10 @@ import datetime as dt
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 
-from alphamind.api import fetch_predict_phase, fetch_train_phase
+from alphamind.api import fetch_data_package, fetch_predict_phase, fetch_train_phase
 from alphamind.data.arrow import column_values
 from alphamind.data.engines.sqlengine.constants import total_risk_factors
 from alphamind.data.engines.universe import Universe
@@ -72,6 +73,144 @@ def test_train_and_predict_phase_return_arrow():
     assert isinstance(predict["predict"]["x"], pa.Table)
     assert column_values(predict["predict"]["x"], "x").tolist() == [2.0, 4.0]
     assert predict["predict"]["code"].tolist() == ["000001", "000002"]
+
+
+def test_train_phase_does_not_materialize_python_timestamps(monkeypatch):
+    original_asarray = np.asarray
+
+    def reject_datetime_lists(values, *args, **kwargs):
+        if isinstance(values, list) and values and isinstance(values[0], dt.datetime):
+            raise AssertionError("training materialized Python timestamps")
+        return original_asarray(values, *args, **kwargs)
+
+    monkeypatch.setattr("alphamind.model.data_preparing.np.asarray", reject_datetime_lists)
+    result = fetch_train_phase(ArrowEngine(), ["x"], "2026-01-06", "1b", Universe("hs300"))
+
+    assert column_values(result["train"]["x"], "x").tolist() == [1.0, 3.0]
+    np.testing.assert_allclose(result["train"]["y"], [[0.01], [0.02]])
+    assert result["train"]["code"].tolist() == ["000001", "000002"]
+
+
+class TimestampUnitEngine(ArrowEngine):
+    def __init__(self, unit):
+        super().__init__()
+        self.unit = unit
+
+    def cast_dates(self, table):
+        index = table.schema.get_field_index("trade_date")
+        dates = pc.cast(table["trade_date"], pa.timestamp(self.unit, tz="UTC"))
+        return table.set_column(index, "trade_date", dates)
+
+    def fetch_factor_range(self, universe, factors, dates=None):
+        return self.cast_dates(super().fetch_factor_range(universe, factors, dates))
+
+    def fetch_dx_return_range(self, universe, dates=None, horizon=0):
+        return self.cast_dates(super().fetch_dx_return_range(universe, dates, horizon))
+
+    def fetch_risk_model_range(self, universe, dates=None, risk_model="short"):
+        metadata, table = super().fetch_risk_model_range(universe, dates, risk_model)
+        return metadata, self.cast_dates(table)
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+def test_train_phase_normalizes_utc_timestamp_units(unit):
+    result = fetch_train_phase(
+        TimestampUnitEngine(unit), ["x"], "2026-01-06", "1b", Universe("hs300")
+    )
+
+    assert result["train"]["x"].schema == pa.schema([("x", pa.float64())])
+    assert column_values(result["train"]["x"], "x").tolist() == [1.0, 3.0]
+    np.testing.assert_allclose(result["train"]["y"], [[0.01], [0.02]])
+    assert result["train"]["code"].tolist() == ["000001", "000002"]
+
+
+def test_data_package_preserves_datetime_bucket_keys():
+    result = fetch_data_package(
+        ArrowEngine(),
+        ["x"],
+        "2026-01-06",
+        "2026-01-06",
+        "1b",
+        Universe("hs300"),
+        300,
+    )
+    expected = {dt.datetime(2026, 1, 6, tzinfo=dt.timezone.utc)}
+    for section, names in (("train", ("x", "y", "risk")), ("predict", ("x", "y", "code"))):
+        for name in names:
+            assert set(result[section][name]) == expected
+
+
+def test_train_phase_preserves_processing_risk_and_code_alignment(monkeypatch):
+    class RiskEngine(ArrowEngine):
+        def fetch_risk_model_range(self, universe, dates=None, risk_model="short"):
+            data = {
+                **self.keys,
+                **{name: np.zeros(4) for name in total_risk_factors},
+                "BETA": [0.1, 0.2, 10.0, 20.0],
+            }
+            return None, pa.table(data)
+
+    def add_one(values, groups):
+        return values + 1.0
+
+    def double(values, groups):
+        return values * 2.0
+
+    risk_values = []
+
+    def add_risk(risk, values, groups):
+        risk_values.append(risk.copy())
+        return values + risk
+
+    monkeypatch.setattr("alphamind.data.processing.neutralize", add_risk)
+    result = fetch_train_phase(
+        RiskEngine(),
+        ["x"],
+        "2026-01-06",
+        "1b",
+        Universe("hs300"),
+        neutralized_risk=["BETA"],
+        pre_process=[add_one],
+        post_process=[double],
+    )["train"]
+
+    assert result["code"].tolist() == ["000001", "000002"]
+    np.testing.assert_allclose(result["x"]["x"].to_numpy(), [4.2, 8.4])
+    np.testing.assert_allclose(result["y"].ravel(), [2.22, 2.44])
+    for risk in risk_values:
+        np.testing.assert_allclose(risk, [[0.1], [0.2]])
+
+
+def test_train_phase_drops_null_rows_without_changing_code_alignment():
+    class NullEngine(ArrowEngine):
+        def fetch_factor_range(self, universe, factors, dates=None):
+            table = super().fetch_factor_range(universe, factors, dates)
+            return table.set_column(2, "x", pa.array([1.0, None, 2.0, 4.0]))
+
+        def fetch_dx_return_range(self, universe, dates=None, horizon=0):
+            table = super().fetch_dx_return_range(universe, dates, horizon)
+            return table.set_column(2, "dx", pa.array([0.01, 0.02, None, 0.04]))
+
+    result = fetch_train_phase(NullEngine(), ["x"], "2026-01-07", "1b", Universe("hs300"), batch=2)[
+        "train"
+    ]
+
+    assert result["code"].tolist() == ["000001", "000002"]
+    assert result["x"]["x"].to_pylist() == [1.0, 4.0]
+    np.testing.assert_allclose(result["y"], [[0.01], [0.04]])
+
+
+def test_train_phase_rejects_a_window_without_previous_data():
+    class ReferenceOnlyEngine(TimestampUnitEngine):
+        def __init__(self):
+            super().__init__("us")
+
+        def cast_dates(self, table):
+            table = super().cast_dates(table)
+            return table.filter(pc.equal(table["trade_date"], pa.scalar(self.dates[1])))
+
+    with pytest.raises(ValueError, match="No previous data"):
+        fetch_train_phase(ReferenceOnlyEngine(), ["x"], "2026-01-06", "1b", Universe("hs300"))
 
 
 @pytest.mark.parametrize("factor_order", [[0, 1, 2, 3], [0, 1, 3, 2]], ids=["original", "swapped"])

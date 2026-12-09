@@ -104,7 +104,9 @@ def _merge_df(engine, names, factor_df, target_df, universe, dates, risk_model, 
     x_values = to_numpy(train_x, names, dtype=float)
     y_values = to_numpy(train_y, ["dx"], dtype=float)
     codes = column_values(train_x, "code")
-    date_label = np.asarray(train_x["trade_date"].to_pylist())
+    date_label = pc.cast(
+        pc.cast(train_x["trade_date"], pa.timestamp("us", tz="UTC")), pa.int64()
+    ).to_numpy(zero_copy_only=False)
     dates = np.unique(date_label)
     return target_df, dates, date_label, risk_exp, x_values, y_values, train_x, train_y, codes
 
@@ -288,9 +290,13 @@ def fetch_data_package(
     )
     (train_x, train_y, train_risk, predict_x, predict_y, predict_risk, predict_codes) = buckets
 
+    start_timestamp = timestamp_scalar(start_date)
+
     def recent(mapping):
         return {
-            key: value for key, value in mapping.items() if key.strftime("%Y-%m-%d") >= start_date
+            pa.scalar(int(key), type=start_timestamp.type).as_py(): value
+            for key, value in mapping.items()
+            if key >= start_timestamp.value
         }
 
     train_x, train_y, train_risk = recent(train_x), recent(train_y), recent(train_risk)
@@ -300,7 +306,6 @@ def fetch_data_package(
         recent(predict_codes),
     )
     predict_risk = recent(predict_risk) if predict_risk is not None else None
-    start_timestamp = timestamp_scalar(start_date)
     return {
         "x_names": transformer.names,
         "settlement": target_df.filter(pc.greater_equal(target_df["trade_date"], start_timestamp)),
@@ -556,7 +561,7 @@ def fetch_train_phase(
         risk_model,
         neutralized_risk,
     )
-    ref_timestamp = timestamp_scalar(ref_date).as_py()
+    ref_timestamp = timestamp_scalar(ref_date).value
     if dates[-1] == ref_timestamp:
         if len(dates) < 2:
             raise ValueError(f"No previous data for training for the date {ref_date}")
