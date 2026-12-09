@@ -4,12 +4,16 @@ Created on 2017-4-25
 @author: cheng.li
 """
 
+import importlib
 import subprocess
 import sys
 
 import numpy as np
+import pytest
 
 from alphamind.data.winsorize import NormalWinsorizer, winsorize_normal
+
+winsorize_module = importlib.import_module("alphamind.data.winsorize")
 
 
 class TestWinsorize:
@@ -137,3 +141,89 @@ np.testing.assert_allclose(model.transform(values, groups), expected)
     )
 
     assert result.returncode == 0, result.stderr
+
+
+def _expected_fitted_interp(model, values, groups):
+    expected = values.copy()
+    for label in np.unique(groups):
+        fitted_index = np.flatnonzero(model.labels == label).item()
+        rows = np.flatnonzero(groups == label)
+        for column in range(values.shape[1]):
+            target = values[rows, column].copy()
+            mean = model.mean[fitted_index, column]
+            std = model.std[fitted_index, column]
+            upper = mean + model.num_stds * std
+            lower = mean - model.num_stds * std
+            high = target > upper
+            if high.any():
+                ranks = target[high].argsort().argsort()
+                target[high] = upper + ranks / high.sum() * model.interval * std
+            low = target < lower
+            if low.any():
+                ranks = (-target[low]).argsort().argsort()
+                target[low] = lower - ranks / low.sum() * model.interval * std
+            expected[rows, column] = target
+    return expected
+
+
+def test_normal_winsorizer_interp_preserves_fitted_group_semantics():
+    base = np.array(
+        [
+            0.0,
+            0.0,
+            10.0,
+            10.0,
+            10.0,
+            10.0,
+            np.nan,
+            1.0,
+            2.0,
+            3.0,
+            4.0,
+            20.0,
+            -20.0,
+            -1.0,
+            0.0,
+            0.0,
+            1.0,
+            20.0,
+        ]
+    )
+    values = np.column_stack((base, 2 * base))
+    groups = np.repeat([10, 20, 30], 6)
+    model = NormalWinsorizer(num_stds=0, method="interp")
+    model.fit(values, groups)
+    shuffled = np.array([17, 0, 12, 6, 3, 15, 1, 9, 5, 14, 2, 7, 16, 4, 11, 8, 13, 10])
+    selections = [
+        np.arange(len(groups)),
+        shuffled,
+        np.arange(12, 18),
+        np.array([16, 2, 13, 4, 17, 0]),
+    ]
+    for selection in selections:
+        current_values = values[selection]
+        current_groups = groups[selection]
+        original_values = current_values.copy()
+        original_groups = current_groups.copy()
+        actual = model.transform(current_values, current_groups)
+        expected = _expected_fitted_interp(model, current_values, current_groups)
+        np.testing.assert_allclose(actual, expected, atol=1e-12, equal_nan=True)
+        np.testing.assert_array_equal(current_values, original_values)
+        np.testing.assert_array_equal(current_groups, original_groups)
+
+    with pytest.raises(ValueError, match="group label not found"):
+        model.transform(values[:1], np.array([40]))
+
+
+def test_normal_winsorizer_interp_reuses_fitted_group_lookup(monkeypatch):
+    values = np.array([[1.0], [3.0], [20.0], [10.0], [14.0], [40.0]])
+    groups = np.array([10, 10, 10, 20, 20, 20])
+    model = NormalWinsorizer(num_stds=1, method="interp")
+    model.fit(values, groups)
+    expected = model.transform(values, groups)
+
+    def unexpected_mapping(groups):
+        raise AssertionError("transform remapped the original group labels")
+
+    monkeypatch.setattr(winsorize_module, "group_mapping", unexpected_mapping)
+    np.testing.assert_allclose(model.transform(values, groups), expected)

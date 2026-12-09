@@ -51,6 +51,8 @@ def interp_values_2d(
 
     for k in range(max_cat + 1):
         target_idx = np.where(groups == k)[0].flatten()
+        if target_idx.size == 0:
+            continue
         for j in range(width):
             target_x = x[target_idx, j]
             target_res = target_x.copy()
@@ -181,7 +183,7 @@ class NormalWinsorizer(object):
             else:
                 res = interp_values_2d(
                     x,
-                    group_mapping(groups),
+                    index,
                     self.mean[index],
                     self.std[index],
                     self.num_stds,

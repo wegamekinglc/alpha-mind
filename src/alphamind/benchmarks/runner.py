@@ -19,7 +19,7 @@ from alphamind.data.arrow import read_parquet, write_parquet
 from alphamind.data.neutralize import neutralize
 from alphamind.data.standardize import standardize
 from alphamind.data.transformer import Transformer
-from alphamind.data.winsorize import winsorize_normal
+from alphamind.data.winsorize import NormalWinsorizer, winsorize_normal
 from alphamind.formula import MA, SHIFT, CSRank
 from alphamind.portfolio.percentbuilder import percent_build
 from alphamind.portfolio.rankbuilder import rank_build
@@ -29,6 +29,22 @@ from alphamind.strategy.intraday import run_intraday_backtest
 def _matrix_operation(size, operation):
     values = np.random.default_rng(42).normal(size=(size, 4))
     return lambda: operation(values)
+
+
+def _grouped_winsorize_operation(size, *, shuffled):
+    rng = np.random.default_rng(42)
+    n_groups = min(100, max(1, size // 2))
+    rows_per_group = (size + n_groups - 1) // n_groups
+    groups = np.repeat(np.arange(n_groups), rows_per_group)[:size]
+    values = rng.normal(size=(size, 4))
+    values[::30] *= 10
+    if shuffled:
+        order = rng.permutation(size)
+        values = values[order]
+        groups = groups[order]
+    fitted = NormalWinsorizer(method="interp", ddof=0 if size == 1 else 1)
+    fitted.fit(values, groups=groups)
+    return lambda: fitted.transform(values, groups=groups)
 
 
 def _neutralize_operation(size):
@@ -171,6 +187,10 @@ def _parquet_operation(size):
 
 WORKLOADS: dict[str, Callable[[int], Callable[[], object]]] = {
     "winsorize": lambda size: _matrix_operation(size, winsorize_normal),
+    "winsorize_grouped_interp": lambda size: _grouped_winsorize_operation(size, shuffled=False),
+    "winsorize_grouped_interp_shuffled": lambda size: _grouped_winsorize_operation(
+        size, shuffled=True
+    ),
     "standardize": lambda size: _matrix_operation(size, standardize),
     "neutralize": _neutralize_operation,
     "rank_build": _rank_operation,
