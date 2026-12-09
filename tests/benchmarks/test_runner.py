@@ -1,6 +1,7 @@
 import datetime as dt
 import json
 
+import numpy as np
 import pyarrow.compute as pc
 import pytest
 
@@ -60,6 +61,56 @@ def test_benchmark_rejects_invalid_sampling_parameters():
     for kwargs in ({"size": 0}, {"samples": 0}, {"warmup": -1}):
         with pytest.raises(ValueError):
             run_case("standardize", **{"size": 16, **kwargs})
+
+
+@pytest.mark.parametrize(
+    ("case", "ordered"),
+    [
+        ("winsorize_grouped_interp", True),
+        ("winsorize_grouped_interp_shuffled", False),
+    ],
+)
+def test_grouped_winsorize_benchmarks_construct_and_fit_before_timing(case, ordered, monkeypatch):
+    models = []
+
+    class RecordingWinsorizer:
+        def __init__(self, method, ddof):
+            assert method == "interp"
+            assert ddof == 1
+            self.fit_calls = 0
+            self.transform_calls = 0
+            models.append(self)
+
+        def fit(self, values, groups):
+            self.fit_calls += 1
+            self.values = values
+            self.groups = groups
+
+        def transform(self, values, groups):
+            self.transform_calls += 1
+            assert values is self.values
+            assert groups is self.groups
+            return values
+
+    monkeypatch.setattr(runner, "NormalWinsorizer", RecordingWinsorizer)
+    operation = WORKLOADS[case](200)
+    model = models[0]
+    assert model.fit_calls == 1
+    assert model.transform_calls == 0
+    assert model.values.shape == (200, 4)
+    is_ordered = bool(np.all(model.groups[:-1] <= model.groups[1:]))
+    assert is_ordered is ordered
+
+    assert operation() is model.values
+    assert model.fit_calls == 1
+    assert model.transform_calls == 1
+
+
+@pytest.mark.parametrize("case", ["winsorize_grouped_interp", "winsorize_grouped_interp_shuffled"])
+def test_grouped_winsorize_benchmarks_support_a_single_row(case):
+    result = run_case(case, size=1, samples=1, warmup=0)
+    assert result["size"] == 1
+    assert result["median_seconds"] > 0
 
 
 def test_default_benchmark_suite_runs_and_displays_all_workloads(tmp_path, capsys):
