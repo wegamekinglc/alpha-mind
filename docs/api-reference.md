@@ -129,6 +129,9 @@ See [Executors](execution.md) for details.
 
 The common model interface is `fit(x, y)`, `predict(x)`, `score(x, y)`, and `ic(x, y)`. See [Machine learning](machine-learning.md) for details.
 
+`fetch_predict_phase(...)` produces a
+[reference-date cross-section](machine-learning.md#prediction-at-the-reference-date).
+
 `DataMeta(..., label_cutoff="prior_session")` and
 `fetch_train_phase(..., label_cutoff="prior_session")` opt in to
 [training with completed return labels](machine-learning.md#training-with-completed-return-labels).

@@ -23,10 +23,11 @@ notebooks through [the notebook runner](../../scripts/execute_notebooks.py).
 For full coverage use `uv run --frozen pytest --cov=alphamind --cov-report=term-missing`.
 The coverage configuration enables branches and sets the minimum to 90%.
 
-MySQL and PostgreSQL service tests use `ALPHAMIND_MYSQL_URI` and
-`ALPHAMIND_POSTGRES_URI`. Use controlled services when reproducing a backend
-issue. Report service skips and preserve the distinction between real-service
-coverage and SQLite or synthetic checks.
+See [Database integration tests](../../docs/development.md#database-integration-tests)
+for the MySQL, PostgreSQL, and ClickHouse connection variables and commands.
+Use controlled services when reproducing a backend issue. Report service skips
+and preserve the distinction between real-service coverage and SQLite or
+synthetic checks.
 
 ## Write a regression test
 

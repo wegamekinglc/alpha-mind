@@ -36,8 +36,8 @@ uv run --frozen ruff format --check .
 
 Use the [testing guide](.codex/references/testing.md) to pick a pytest target
 and decide when the Parquet demo, notebooks, or installed wheel need a check.
-CI runs the Python matrix, MySQL/PostgreSQL integration tests, notebooks,
-and packaging checks, with a 90% branch-coverage gate. Record skipped checks
+CI runs the Python matrix, MySQL, PostgreSQL, and ClickHouse integration
+tests, notebooks, and packaging checks, with a 90% branch-coverage gate. Record skipped checks
 and the reason when they affect confidence. Use the
 [performance guide](.codex/references/performance.md) for measured changes.
 
