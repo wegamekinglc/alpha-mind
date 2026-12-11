@@ -54,9 +54,17 @@ processor.fit(train_values)
 clipped_test = processor.transform(test_values)
 ```
 
-- `flat` clips values outside the normal mean interval to its boundaries.
-- Other `method` values select interpolation paths, and `interval` controls the interpolation interval.
-- Stateless functions calculate statistics on the current sample; stateful classes can apply training-sample statistics to new samples.
+- `method="flat"` clips values at the mean plus or minus `num_stds` standard
+  deviations. `method="interp"` ranks the outliers within each tail and places
+  them in a band extending `interval` standard deviations beyond that bound.
+- Both methods return a NumPy array with the same shape and row order as the
+  two-dimensional input. For grouped processing, supply one label per row.
+  Rows from the same group can be interleaved.
+- `winsorize_normal` calculates statistics on its input sample.
+  `NormalWinsorizer.transform` uses statistics from `fit`. Use the same
+  columns in the same order and, for a grouped fit, supply labels seen
+  during fitting. Unseen labels raise `ValueError`. Interpolation ranks the
+  outliers in the transform sample.
 
 ## Standardization
 

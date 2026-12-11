@@ -144,4 +144,6 @@ uv run ruff check .
 uv run ruff format --check .
 ```
 
-See the [development documentation](development.md) for complete testing, coverage, and build commands. Real database integration tests run only when `ALPHAMIND_MYSQL_URI` or `ALPHAMIND_POSTGRES_URI` is set.
+See the [development documentation](development.md#database-integration-tests)
+for the optional database integration checks. Each backend uses its own
+connection variable, and the ClickHouse checks require the `clickhouse` extra.

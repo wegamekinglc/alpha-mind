@@ -102,6 +102,26 @@ Supply a `DataMeta` instance for SQL-backed calls that fetch their own inputs. I
 
 These interfaces depend on the database data model. Pure Parquet workflows can filter dates directly with Arrow and pass tables to `fit` or `train_model`, as demonstrated by the demo.
 
+### Prediction at the reference date
+
+`fetch_predict_phase` accepts a SQL engine, factor expressions or a
+`Transformer`, a reference date, a rebalancing frequency, and a universe.
+Use `warm_start` to fetch earlier observations for window expressions. With
+`fillna=True`, Arrow `null` factor values are filled using each trading
+day's factor medians. After this step, assets with any required feature
+still set to `null` or `NaN` are excluded from the prediction cross-section.
+Assets with missing requested risk exposures are also excluded. Forward
+labels are joined by `(trade_date, code)` and may be missing.
+
+When the reference date is the latest eligible date, preprocessing uses
+up to the last `batch` available dates ending on that date. The result keeps
+only the reference-date rows. Its `predict` dictionary contains an Arrow
+feature table `x` and one-dimensional NumPy arrays `code` and `y`, in
+matching row order. Use `code` to align assets. The result also includes
+`x_names` in feature-column order. If there are no eligible rows or the
+latest eligible date differs from the reference date, the table and arrays
+are empty.
+
 ### Training with completed return labels
 
 Set `label_cutoff="prior_session"` on `DataMeta` to use completed labels when
