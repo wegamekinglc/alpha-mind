@@ -85,6 +85,72 @@ assert set(counts["weight_count"].to_pylist()) == {500}
 assert attribution.num_rows == 1
 ```
 
+## Align releases before ranking
+
+The demo generates one value per security and day. If your data includes
+revisions, use [point-in-time feature alignment](../../docs/arrow-data.md#point-in-time-feature-alignment)
+before `calculate_features` and `process_features`. Keep the actual availability
+time of each release. This standalone example ranks Friday's observations at
+08:00 UTC on Monday.
+
+```python
+from datetime import date, datetime, timedelta, timezone
+
+import pyarrow as pa
+
+from alphamind.data import Transformer, join_point_in_time
+from alphamind.data.arrow import drop_nulls
+from alphamind.formula import CSRank
+
+friday = date(2026, 12, 4)
+monday = date(2026, 12, 7)
+cutoff = datetime(2026, 12, 7, 8, tzinfo=timezone.utc)
+earlier = cutoff - timedelta(hours=1)
+later = cutoff + timedelta(hours=1)
+decisions = pa.table(
+    {
+        "trade_date": [monday] * 4,
+        "code": ["D", "B", "C", "A"],
+        "decision_at": [cutoff] * 4,
+    }
+)
+versions = pa.table(
+    {
+        "code": ["A", "C", "D", "A", "C"],
+        "observation_date": [friday] * 5,
+        "available_at": [later, cutoff, earlier, cutoff, earlier],
+        "raw_value": [99.0, None, 10.0, 20.0, 30.0],
+    }
+)
+
+aligned = join_point_in_time(decisions, versions, feature_columns=["raw_value"], max_age_days=3)
+assert aligned["code"].to_pylist() == ["D", "B", "C", "A"]
+assert aligned["raw_value"].to_pylist() == [10.0, None, None, 20.0]
+assert aligned["observation_date"].to_pylist() == [friday, None, friday, friday]
+assert aligned["available_at"].to_pylist() == [earlier, None, cutoff, cutoff]
+
+expired = join_point_in_time(decisions, versions, feature_columns=["raw_value"], max_age_days=2)
+assert expired["available_at"].null_count == decisions.num_rows
+
+inputs = aligned.select(["trade_date", "code", "raw_value"])
+rankable = drop_nulls(inputs, ["raw_value"])
+ranked = Transformer({"code": "code", "rank": CSRank("raw_value")}).transform("code", rankable)
+assert ranked["code"].to_pylist() == ["A", "D"]
+assert ranked["rank"].to_pylist() == [2.0, 1.0]
+```
+
+Monday is three calendar days after Friday. A limit of three includes the
+observations and a limit of two excludes them, even though the releases
+arrived on Monday. At 08:00, A's 09:00 revision is still in the future.
+B has no version, so both source fields are null. C's 08:00 revision
+replaces 30 with null and retains its observation date and release time.
+
+The example keeps `aligned` for auditing and excludes missing values from
+the ranking. Selecting just the keys and feature keeps the unsupported
+nanosecond timestamp out of calc-flow. For `CSRank`, `Transformer` sorts by
+`trade_date` and `code` and ranks within each day. Returning the code with
+its rank keeps the results identifiable after sorting.
+
 ## Backtest your own ranked panel
 
 If your scores are already computed, supply a panel and a holding-period
@@ -137,9 +203,69 @@ Choose a new output directory on each run. The command publishes
 date rules, and the log-return calculation, see
 [Ranked backtesting with Parquet](../../docs/parquet-backtesting.md).
 
+## Compare gross and net ranked returns
+
+This standalone example starts in cash, buys A, then sells A to buy B.
+All security returns are zero, so the change in NAV comes entirely from
+[transaction costs](../../docs/parquet-backtesting.md#target-turnover-and-transaction-costs).
+The two decisions have turnover 1 and 2. At 10 basis points per unit of
+turnover, the portfolio retains `0.999 * 0.998 = 0.997002` of its initial NAV.
+
+```python
+from math import exp
+
+import pyarrow as pa
+
+from alphamind.api import run_rank_backtest
+from alphamind.data import write_parquet
+
+first, second, end = "2026-12-07", "2026-12-08", "2026-12-09"
+panel = pa.table(
+    {
+        "trade_date": [first, first, second, second],
+        "code": ["A", "B", "A", "B"],
+        "score": [2, 1, 1, 2],
+        "dx": [0.0] * 4,
+    }
+)
+schedule = pa.table({"trade_date": [first, second], "period_end": [second, end]})
+gross, holdings = run_rank_backtest(panel, schedule, top_n=1)
+net, positions = run_rank_backtest(panel, schedule, top_n=1, transaction_cost_bps=10)
+assert positions.equals(holdings)
+assert positions["code"].to_pylist() == ["A", "B"]
+assert net.column_names == gross.column_names + ["gross_return", "transaction_cost"]
+assert net["gross_return"].equals(gross["return"])
+assert net["turn_over"].to_pylist() == [1.0, 2.0]
+assert net["transaction_cost"].to_pylist() == [0.001, 0.002]
+assert abs(exp(sum(net["return"].to_pylist())) - 0.997002) < 1e-12
+
+write_parquet(panel, "rank-costs/panel.parquet")
+write_parquet(schedule, "rank-costs/schedule.parquet")
+```
+
+From the same working directory, run the installed CLI on Linux with a
+fresh output path. The command below produces six return columns. An
+explicit zero keeps all six columns and charges no fees. Omitting the
+option restores the original four columns with gross log returns.
+
+```bash
+uv run alphamind backtest-parquet --panel rank-costs/panel.parquet \
+    --schedule rank-costs/schedule.parquet --top-n 1 --transaction-cost-bps 10 \
+    --output rank-costs/net
+```
+
+Back in the same Python session, compare both published tables.
+
+```python
+from alphamind.data import read_parquet
+
+assert read_parquet("rank-costs/net/returns.parquet").equals(net)
+assert read_parquet("rank-costs/net/positions.parquet").equals(positions)
+```
+
 ## Using your own Parquet data
 
-The full demo command regenerates all inputs. To use your own panel, write the input files and call the downstream stage functions from your own driver.
+The full demo command regenerates all inputs. To use your own panel, write the input files and call the downstream stage functions from your own driver. For delayed or revised features, [align releases](#align-releases-before-ranking) before writing the panel and keep the release history separately.
 
 1. Write the panel to `input/research.parquet` with `write_parquet`. Use the [input schema](../../docs/setup.md#input-data), with one row per `(trade_date, code)` and rows sorted by date and code. Supply a forward return for every row you intend to settle.
 2. Adapt the expression dictionary in `calculate_features` and keep `FEATURES` aligned with the resulting signal names. Process each date's cross-section independently in `process_features`.

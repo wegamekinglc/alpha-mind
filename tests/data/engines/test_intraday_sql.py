@@ -1,6 +1,7 @@
 import datetime as dt
 import os
 from contextlib import contextmanager, nullcontext
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pyarrow as pa
@@ -201,6 +202,51 @@ def test_intraday_backtest_matches_expected_results_for_each_data_source(source,
             0.7455 / nav[3],
         ]
     )
+
+
+def test_sql_intraday_fills_requires_boolean():
+    engine = Mock()
+    with pytest.raises(ValueError, match="return_fills"):
+        run_sql_intraday_backtest(engine, FIRST_BAR, SECOND_BAR, strategy_id=1, return_fills=1)
+    engine.fetch_intraday_data.assert_not_called()
+
+
+@pytest.mark.parametrize("last_open", [100.0, 120.0])
+def test_sql_intraday_fills_match_arrow_and_expire_at_range_end(
+    intraday_sql, last_open, monkeypatch
+):
+    sql = intraday_sql
+    third = SECOND_BAR + 1
+    bars = _bars(
+        [
+            (time, code, last_open if (time, code) == (third, "A") else 100.0, 100.0)
+            for time in (FIRST_BAR, SECOND_BAR, third)
+            for code in ("B", "A")
+        ]
+    )
+    targets = _targets([(FIRST_BAR, "A", 1.0), (SECOND_BAR, "B", 1.0), (third, "A", 1.0)])
+    sql.create_intraday_tables()
+    sql.write_intraday_bars(bars)
+    sql.write_intraday_targets(targets, strategy_id=1)
+    fetch = Mock(wraps=sql.fetch_intraday_data)
+    monkeypatch.setattr(sql, "fetch_intraday_data", fetch)
+    start = pa.scalar(FIRST_BAR, type=TIMESTAMP)
+    for count, stop, codes in [(3, third, ["A", "A", "B"]), (2, SECOND_BAR, ["A"])]:
+        end = pa.scalar(stop, type=TIMESTAMP)
+        expected = run_intraday_backtest(
+            bars.slice(0, 2 * count),
+            targets.slice(0, count),
+            transaction_cost_bps=5,
+            return_fills=True,
+        )
+        actual = run_sql_intraday_backtest(
+            sql, start, end, strategy_id=1, transaction_cost_bps=5, return_fills=True
+        )
+        fetch.assert_called_once_with(start, end, strategy_id=1, bar_set_id=1)
+        fetch.reset_mock()
+        assert len(actual) == 3
+        assert all(table.equals(reference) for table, reference in zip(actual, expected))
+        assert actual[2]["code"].to_pylist() == codes
 
 
 def test_sql_intraday_preserves_nanoseconds_and_fills_at_the_next_open(intraday_sql):

@@ -1,11 +1,28 @@
 from __future__ import annotations
 
+from typing import Literal, Union, overload
+
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
 from alphamind.data.arrow import TableInput, as_arrow_array, column_values
-from alphamind.data.intraday import KEYS, prepare_intraday_bars, prepare_intraday_targets
+from alphamind.data.intraday import KEYS, TIMESTAMP, prepare_intraday_bars, prepare_intraday_targets
+
+_Replay = tuple[pa.Table, pa.Table]
+_ReplayWithFills = tuple[pa.Table, pa.Table, pa.Table]
+_FILL_SCHEMA = pa.schema(
+    [
+        ("timestamp", TIMESTAMP),
+        ("signal_timestamp", TIMESTAMP),
+        ("code", pa.string()),
+        ("fill_price", pa.float64()),
+        ("quantity_delta", pa.float64()),
+        ("notional_delta", pa.float64()),
+        ("open_nav", pa.float64()),
+        ("fee", pa.float64()),
+    ]
+)
 
 
 def _section_offsets(timestamps: np.ndarray) -> np.ndarray:
@@ -27,9 +44,70 @@ def _check_nav(nav: float, timestamp: np.datetime64) -> None:
         raise ValueError(f"Portfolio NAV must remain finite and positive at {timestamp} UTC")
 
 
+def _check_return_fills(value):
+    if not isinstance(value, bool):
+        raise ValueError("return_fills must be a bool")
+
+
+def _fill_table(bars: pa.Table, trades, fee_rate: float) -> pa.Table:
+    if not trades:
+        return _FILL_SCHEMA.empty_table()
+    rows, signals, amounts, navs = zip(*trades)
+    counts = [len(indices) for indices in rows]
+    quotes = bars.take(np.concatenate(rows))
+    notionals = np.concatenate(amounts)
+    return pa.Table.from_arrays(
+        [
+            quotes["timestamp"],
+            np.repeat(signals, counts),
+            quotes["code"],
+            quotes["open"],
+            pc.divide(notionals, quotes["open"]),
+            notionals,
+            np.repeat(navs, counts),
+            np.abs(notionals) * fee_rate,
+        ],
+        schema=_FILL_SCHEMA,
+    )
+
+
+@overload
 def run_intraday_backtest(
-    bars: TableInput, targets: TableInput, *, transaction_cost_bps: float = 0.0
-) -> tuple[pa.Table, pa.Table]:
+    bars: TableInput,
+    targets: TableInput,
+    *,
+    transaction_cost_bps: float = 0.0,
+    return_fills: Literal[False] = False,
+) -> _Replay: ...
+
+
+@overload
+def run_intraday_backtest(
+    bars: TableInput,
+    targets: TableInput,
+    *,
+    transaction_cost_bps: float = 0.0,
+    return_fills: Literal[True],
+) -> _ReplayWithFills: ...
+
+
+@overload
+def run_intraday_backtest(
+    bars: TableInput,
+    targets: TableInput,
+    *,
+    transaction_cost_bps: float = 0.0,
+    return_fills: bool,
+) -> Union[_Replay, _ReplayWithFills]: ...
+
+
+def run_intraday_backtest(
+    bars: TableInput,
+    targets: TableInput,
+    *,
+    transaction_cost_bps: float = 0.0,
+    return_fills: bool = False,
+) -> Union[_Replay, _ReplayWithFills]:
     """Fill close-time portfolio targets at the next supplied bar's open.
 
     Bars require ``timestamp``, ``code``, ``open`` and ``close``. Targets
@@ -42,7 +120,10 @@ def run_intraday_backtest(
     Returns per-bar performance and nonzero closing positions as Arrow tables.
     Returns are simple and net of proportional trading costs. Quantities carry
     across gaps in the supplied bars. A target on the final bar expires.
+    Set return_fills to include a third table of nonzero net trades at the open,
+    labelled by the execution bar's end and the previous signal's timestamp.
     """
+    _check_return_fills(return_fills)
     fee_rate = float(transaction_cost_bps) / 10_000
     if not np.isfinite(fee_rate) or fee_rate < 0.0:
         raise ValueError("transaction_cost_bps must be finite and nonnegative")
@@ -76,6 +157,7 @@ def run_intraday_backtest(
     quantities = np.empty(0)
     net_returns, navs, turnovers, costs, leverages = np.empty((5, bar_times.size))
     position_rows, position_weights = [], []
+    trades = []
     for bar, time_ns in enumerate(bar_times):
         timestamp = np.datetime64(int(time_ns), "ns")
         start, stop = bar_offsets[bar : bar + 2]
@@ -102,6 +184,10 @@ def run_intraday_backtest(
             cost = turnover * fee_rate
             net_open_nav = open_nav * (1.0 - cost)
             _check_nav(net_open_nav, timestamp)
+            if return_fills:
+                filled = np.flatnonzero(traded)
+                if filled.size:
+                    trades.append((start + filled, signal_times[signal], traded[filled], open_nav))
             cash = net_open_nav - new_values.sum()
             held_codes, held_rows = new_codes, new_rows
             quantities = new_values / opens[new_rows]
@@ -139,14 +225,66 @@ def run_intraday_backtest(
     else:
         positions = bars.select(KEYS).slice(0, 0)
         weights = pa.array([], type=pa.float64())
-    return returns, positions.append_column("weight", weights)
+    positions = positions.append_column("weight", weights)
+    if return_fills:
+        return returns, positions, _fill_table(bars, trades, fee_rate)
+    return returns, positions
+
+
+@overload
+def run_sql_intraday_backtest(
+    engine,
+    start,
+    end,
+    *,
+    strategy_id: int,
+    bar_set_id: int = 1,
+    transaction_cost_bps: float = 0.0,
+    return_fills: Literal[False] = False,
+) -> _Replay: ...
+
+
+@overload
+def run_sql_intraday_backtest(
+    engine,
+    start,
+    end,
+    *,
+    strategy_id: int,
+    bar_set_id: int = 1,
+    transaction_cost_bps: float = 0.0,
+    return_fills: Literal[True],
+) -> _ReplayWithFills: ...
+
+
+@overload
+def run_sql_intraday_backtest(
+    engine,
+    start,
+    end,
+    *,
+    strategy_id: int,
+    bar_set_id: int = 1,
+    transaction_cost_bps: float = 0.0,
+    return_fills: bool,
+) -> Union[_Replay, _ReplayWithFills]: ...
 
 
 def run_sql_intraday_backtest(
-    engine, start, end, *, strategy_id: int, bar_set_id: int = 1, transaction_cost_bps: float = 0.0
-) -> tuple[pa.Table, pa.Table]:
-    """Replay one SQL bar set and strategy over an inclusive timestamp range."""
+    engine,
+    start,
+    end,
+    *,
+    strategy_id: int,
+    bar_set_id: int = 1,
+    transaction_cost_bps: float = 0.0,
+    return_fills: bool = False,
+) -> Union[_Replay, _ReplayWithFills]:
+    """Replay one SQL bar set and strategy over an inclusive range, optionally returning fills."""
+    _check_return_fills(return_fills)
     bars, targets = engine.fetch_intraday_data(
         start, end, strategy_id=strategy_id, bar_set_id=bar_set_id
     )
-    return run_intraday_backtest(bars, targets, transaction_cost_bps=transaction_cost_bps)
+    return run_intraday_backtest(
+        bars, targets, transaction_cost_bps=transaction_cost_bps, return_fills=return_fills
+    )

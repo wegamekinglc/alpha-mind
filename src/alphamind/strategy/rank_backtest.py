@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import math
 from datetime import date
-from numbers import Integral
+from decimal import Context, Decimal, localcontext
+from numbers import Integral, Real
 
 import numpy as np
 import pyarrow as pa
@@ -21,6 +22,9 @@ _RETURNS = pa.schema(
         ("return", pa.float64()),
         ("turn_over", pa.float64()),
     ]
+)
+_NET_RETURNS = pa.schema(
+    [*_RETURNS, ("gross_return", pa.float64()), ("transaction_cost", pa.float64())]
 )
 _POSITIONS = pa.schema([("trade_date", _DATE), ("code", pa.string()), ("weight", pa.float64())])
 
@@ -118,11 +122,47 @@ def _rank_schedule(data):
     return schedule
 
 
-def run_rank_backtest(panel, schedule, *, top_n: int) -> tuple[pa.Table, pa.Table]:
-    """Return decision-dated performance and equal-weight holdings from ranked Arrow inputs."""
+def _fee_rate(bps):
+    message = "transaction_cost_bps must be a finite nonnegative real number"
+    if isinstance(bps, (bool, np.timedelta64)) or not isinstance(bps, (Real, Decimal)):
+        raise ValueError(message)
+    try:
+        value = float(bps)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError(message) from exc
+    if not math.isfinite(value) or bps < 0:
+        raise ValueError(message)
+    return value / 10_000
+
+
+def _net_log_return(gross: float, cost: float, day: date) -> float:
+    """Compute log(exp(gross) - cost) without exponentiating gross."""
+    if cost == 0:
+        return gross
+    difference = math.log(cost) - gross
+    if abs(difference) <= math.log(2):
+        # Rounding log(cost) to float can erase the sign of a small multiplier.
+        with localcontext(Context(prec=80)):
+            precise = Decimal.from_float(cost).ln() - Decimal.from_float(gross)
+        if precise < 0:
+            return gross + math.log(-math.expm1(float(precise)))
+    elif difference < 0:
+        return gross + math.log1p(-math.exp(difference))
+    raise ValueError(f"Nonpositive net multiplier for trade_date {day}")
+
+
+def run_rank_backtest(
+    panel, schedule, *, top_n: int, transaction_cost_bps: float | None = None
+) -> tuple[pa.Table, pa.Table]:
+    """Return decision-dated log returns and equal-weight holdings from ranked Arrow inputs.
+
+    Supplying a rate, including zero, makes return net of target turnover costs.
+    The extra columns report the gross log return and cost as a fraction of starting NAV.
+    """
     if isinstance(top_n, bool) or not isinstance(top_n, Integral) or top_n <= 0:
         raise ValueError("top_n must be a positive integer")
     top_n = int(top_n)
+    fee_rate = None if transaction_cost_bps is None else _fee_rate(transaction_cost_bps)
     panel = _rank_panel(panel)
     schedule = _rank_schedule(schedule)
     panel_dates = pc.cast(panel["trade_date"], pa.int64()).to_numpy()
@@ -156,12 +196,17 @@ def run_rank_backtest(panel, schedule, *, top_n: int) -> tuple[pa.Table, pa.Tabl
         )
         turn_over, executed = executor.execute(target)
         holdings.append(executed)
-        returns.append(
-            {
-                "trade_date": day,
-                "period_end": schedule["period_end"][index].as_py(),
-                "return": log_return,
-                "turn_over": turn_over,
-            }
-        )
-    return pa.Table.from_pylist(returns, schema=_RETURNS), pa.concat_tables(holdings)
+        row = {
+            "trade_date": day,
+            "period_end": schedule["period_end"][index].as_py(),
+            "return": log_return,
+            "turn_over": turn_over,
+        }
+        if fee_rate is not None:
+            cost = turn_over * fee_rate
+            row["gross_return"] = log_return
+            row["transaction_cost"] = cost
+            row["return"] = _net_log_return(log_return, cost, day.date())
+        returns.append(row)
+    schema = _RETURNS if fee_rate is None else _NET_RETURNS
+    return pa.Table.from_pylist(returns, schema=schema), pa.concat_tables(holdings)
