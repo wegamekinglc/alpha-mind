@@ -1,6 +1,7 @@
 import datetime as dt
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 
 from alphamind.api import read_parquet, run_intraday_backtest, write_parquet
@@ -9,6 +10,18 @@ TIMESTAMP = pa.timestamp("ns", tz="UTC")
 FIRST_BAR = dt.datetime(2026, 1, 5, 9, 31, tzinfo=dt.timezone.utc)
 SECOND_BAR = FIRST_BAR + dt.timedelta(minutes=1)
 THIRD_BAR = SECOND_BAR + dt.timedelta(minutes=1)
+FILL_SCHEMA = pa.schema(
+    [
+        ("timestamp", TIMESTAMP),
+        ("signal_timestamp", TIMESTAMP),
+        ("code", pa.string()),
+        ("fill_price", pa.float64()),
+        ("quantity_delta", pa.float64()),
+        ("notional_delta", pa.float64()),
+        ("open_nav", pa.float64()),
+        ("fee", pa.float64()),
+    ]
+)
 
 
 def _bars(rows, *, timestamp_type=TIMESTAMP):
@@ -28,6 +41,124 @@ def _targets(rows, *, timestamp_type=TIMESTAMP):
         [("timestamp", timestamp_type), ("code", pa.string()), ("weight", pa.float64())]
     )
     return pa.Table.from_pylist([dict(zip(schema.names, row)) for row in rows], schema=schema)
+
+
+def _assert_fill_totals(performance, fills):
+    assert fills.schema == FILL_SCHEMA
+    assert all(column.null_count == 0 for column in fills.columns)
+    for i, timestamp in enumerate(performance["timestamp"]):
+        group = fills.filter(pc.equal(fills["timestamp"], timestamp))
+        turnover = performance["turn_over"][i].as_py()
+        cost = performance["transaction_cost"][i].as_py()
+        if not group.num_rows:
+            assert turnover == cost == 0
+            continue
+        assert all(
+            signal == performance["signal_timestamp"][i] for signal in group["signal_timestamp"]
+        )
+        nav = group["open_nav"][0].as_py()
+        assert nav > 0 and group["open_nav"].to_pylist() == [nav] * group.num_rows
+        traded = sum(abs(value) for value in group["notional_delta"].to_pylist())
+        fees = sum(group["fee"].to_pylist())
+        assert turnover == pytest.approx(traded / nav, rel=0, abs=1e-12)
+        assert cost == pytest.approx(fees / nav, rel=0, abs=1e-12)
+
+
+@pytest.mark.parametrize(
+    "last_open, open_nav, final_nav", [(100.0, 0.9995, 0.99850025), (120.0, 1.1995, 1.19830025)]
+)
+def test_intraday_fills_reconcile_at_the_execution_open(last_open, open_nav, final_nav):
+    first = 1_767_000_000_000_000_001
+    second, third = first + 1, first + 2
+    bars = _bars(
+        [
+            (third, "B", 100, 100),
+            (first, "A", 100, 100),
+            (second, "B", 100, 100),
+            (first, "B", 100, 100),
+            (third, "A", last_open, 100),
+            (second, "A", 100, 100),
+        ],
+        timestamp_type=pa.timestamp("ns", "Asia/Shanghai"),
+    )
+    targets = _targets([(second, "B", 1), (third, "A", 1), (first, "A", 1)])
+    base, held = run_intraday_backtest(bars, targets, transaction_cost_bps=5)
+    performance, positions, fills = run_intraday_backtest(
+        bars.to_reader(max_chunksize=2),
+        targets.to_batches()[0],
+        transaction_cost_bps=5,
+        return_fills=True,
+    )
+
+    assert performance.equals(base) and positions.equals(held)
+    assert fills["timestamp"].cast(pa.int64()).to_pylist() == [second, third, third]
+    assert fills["signal_timestamp"].cast(pa.int64()).to_pylist() == [first, second, second]
+    assert fills["code"].to_pylist() == ["A", "A", "B"]
+    sale = last_open / 100
+    for field, expected in {
+        "fill_price": [100.0, last_open, 100.0],
+        "quantity_delta": [0.01, -0.01, open_nav / 100],
+        "notional_delta": [1.0, -sale, open_nav],
+        "open_nav": [1.0, open_nav, open_nav],
+        "fee": [0.0005, sale * 0.0005, open_nav * 0.0005],
+    }.items():
+        assert fills[field].to_pylist() == pytest.approx(expected, rel=0, abs=1e-12)
+    assert performance["nav"][-1].as_py() == pytest.approx(final_nav, rel=0, abs=1e-12)
+    assert performance["return"][-1].as_py() == pytest.approx(
+        final_nav / 0.9995 - 1, rel=0, abs=1e-12
+    )
+    _assert_fill_totals(performance, fills)
+
+
+@pytest.mark.parametrize("price", [100.0, 49.0])
+def test_intraday_fills_exclude_only_exact_zero_trades(price):
+    bars = _bars([(time, "A", price, price) for time in (FIRST_BAR, SECOND_BAR, THIRD_BAR)])
+    targets = _targets([(FIRST_BAR, "A", 0.5), (SECOND_BAR, "A", 0.5)])
+    performance, _, fills = run_intraday_backtest(bars, targets, return_fills=True)
+
+    assert performance["signal_timestamp"][-1].as_py() == SECOND_BAR
+    if price == 100:
+        assert fills["notional_delta"].to_pylist() == [0.5]
+    else:
+        assert fills.num_rows == 2
+        assert fills["notional_delta"][1].as_py() == performance["turn_over"][2].as_py() > 0
+    _assert_fill_totals(performance, fills)
+
+
+def test_intraday_fills_net_reversal_and_short_cover():
+    fourth = THIRD_BAR + dt.timedelta(minutes=1)
+    bars = _bars([(time, "A", 100, 100) for time in (FIRST_BAR, SECOND_BAR, THIRD_BAR, fourth)])
+    targets = _targets([(FIRST_BAR, "A", 0.5), (SECOND_BAR, "A", -0.5), (THIRD_BAR, "A", 0)])
+    performance, _, fills = run_intraday_backtest(bars, targets, return_fills=True)
+    assert fills["notional_delta"].to_pylist() == [0.5, -1.0, 0.5]
+    assert fills["quantity_delta"].to_pylist() == [0.005, -0.01, 0.005]
+    assert fills["fee"].to_pylist() == [0.0] * 3
+    _assert_fill_totals(performance, fills)
+
+
+@pytest.mark.parametrize(
+    "times, signals",
+    [
+        ([], []),
+        ([FIRST_BAR], []),
+        ([FIRST_BAR], [(FIRST_BAR, "A", 1)]),
+        ([FIRST_BAR, SECOND_BAR], [(FIRST_BAR, "A", 0)]),
+    ],
+)
+def test_intraday_fills_empty_schema(times, signals):
+    bars = _bars([(time, "A", 100, 100) for time in times])
+    targets = _targets(signals)
+    base, held = run_intraday_backtest(bars, targets, return_fills=False)
+    performance, positions, fills = run_intraday_backtest(bars, targets, return_fills=True)
+    assert performance.equals(base) and positions.equals(held)
+    assert fills.num_rows == 0
+    _assert_fill_totals(performance, fills)
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, "false"])
+def test_intraday_fills_requires_boolean(value):
+    with pytest.raises(ValueError, match="return_fills"):
+        run_intraday_backtest(_bars([]), _targets([]), return_fills=value)
 
 
 def test_intraday_target_fills_at_next_open_and_applies_cost():
