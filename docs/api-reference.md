@@ -24,6 +24,11 @@ Module: `alphamind.data.arrow`
 
 See [Arrow and files](arrow-data.md) for details.
 
+`alphamind.data.join_point_in_time(decisions, versions, *, feature_columns, max_age_days=None)`
+returns a `pyarrow.Table` in decision order with the selected features,
+`observation_date` and `available_at` appended. See
+[Point-in-time feature alignment](arrow-data.md#point-in-time-feature-alignment).
+
 ## Trading calendar
 
 Module: `alphamind.data.calendar`
