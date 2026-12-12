@@ -124,7 +124,7 @@ def _rank_schedule(data):
 
 def _fee_rate(bps):
     message = "transaction_cost_bps must be a finite nonnegative real number"
-    if isinstance(bps, bool) or not isinstance(bps, (Real, Decimal)):
+    if isinstance(bps, (bool, np.timedelta64)) or not isinstance(bps, (Real, Decimal)):
         raise ValueError(message)
     try:
         value = float(bps)

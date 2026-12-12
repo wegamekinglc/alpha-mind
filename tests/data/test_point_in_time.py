@@ -3,6 +3,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from itertools import permutations
 
+import numpy as np
 import pyarrow as pa
 import pytest
 
@@ -205,6 +206,92 @@ def test_empty_tables_preserve_complete_schema(inputs):
     assert all(col.null_count == 1 for col in misses.columns[-3:])
 
 
+@pytest.mark.parametrize("nested", [False, True], ids=["dictionary", "struct"])
+def test_dictionary_features_keep_independent_batch_dictionaries(nested):
+    codes = [f"A{i}" for i in range(65)]
+    batches = []
+    for release in (T, T + 1):
+        sector = pa.DictionaryArray.from_arrays(
+            pa.array(range(65), type=pa.int8()), [f"{release}-{code}" for code in codes]
+        )
+        if nested:
+            sector = pa.StructArray.from_arrays([sector], names=["name"])
+        batches.append(
+            pa.table(
+                {
+                    "code": codes,
+                    "observation_date": [_day(7)] * 65,
+                    "available_at": pa.array([release] * 65, type=UTC_NS),
+                    "sector": sector,
+                }
+            )
+        )
+    versions = pa.concat_tables(batches)
+    # Each dictionary fits int8, but all 130 distinct values cannot share one.
+    rows = [(8, codes[-1], T), (9, codes[0], T + 1), (8, "missing", None), (9, "missing", None)]
+    rows.extend((day, code, time) for code in codes[1:-1] for day, time in [(9, T + 1), (8, T)])
+    rows.extend([(8, codes[0], T), (9, codes[-1], T + 1)])
+    decisions = pa.table(
+        {
+            "trade_date": [_day(day) for day, _, _ in rows],
+            "code": [code for _, code, _ in rows],
+            "decision_at": pa.array(
+                [time if time is not None else T for _, _, time in rows], type=UTC_NS
+            ),
+        }
+    )
+    result = data.join_point_in_time(decisions, versions.to_reader(), feature_columns=["sector"])
+    result.validate(full=True)
+    assert result["sector"].type == versions["sector"].type
+    expected = [None if time is None else f"{time}-{code}" for _, code, time in rows]
+    if nested:
+        expected = [{"name": name} if name is not None else None for name in expected]
+    assert result["sector"].to_pylist() == expected
+    assert result["available_at"].cast(pa.int64()).to_pylist() == [time for _, _, time in rows]
+    # The second dictionary is irrelevant to both an early cutoff and empty decisions.
+    for count in (0, 1):
+        early = decisions.slice(0, count)
+        actual = data.join_point_in_time(early, versions, feature_columns=["sector"])
+        expected = data.join_point_in_time(early, batches[0], feature_columns=["sector"])
+        assert actual.equals(expected)
+
+
+@pytest.mark.skipif(not hasattr(pa, "string_view"), reason="Requires Arrow string views")
+@pytest.mark.parametrize("count", [0, 2])
+def test_view_features_keep_type_nulls_and_provenance(count):
+    decisions = pa.table(
+        {
+            "trade_date": [_day(8)] * 3,
+            "code": ["B", "C", "A"],
+            "decision_at": [_instant(8)] * 3,
+        }
+    )
+    versions = pa.table(
+        {
+            "code": ["A", "B"],
+            "observation_date": [_day(7)] * 2,
+            "available_at": [_instant(7), _instant(8)],
+            "sector": pa.array([None, "Technology services"], type=pa.string_view()),
+            "value": [1, 2],
+        }
+    ).slice(0, count)
+    result = data.join_point_in_time(
+        decisions, versions.to_reader(max_chunksize=1), feature_columns=["sector", "value"]
+    )
+    assert result["sector"].type == pa.string_view()
+    assert result["sector"].to_pylist() == (
+        ["Technology services", None, None] if count else [None] * 3
+    )
+    assert result["value"].to_pylist() == ([2, None, 1] if count else [None] * 3)
+    assert result["available_at"].to_pylist() == (
+        [_instant(8), None, _instant(7)] if count else [None] * 3
+    )
+    empty = data.join_point_in_time(
+        decisions.slice(0, 0), versions, feature_columns=["sector", "value"]
+    )
+    assert empty.num_rows == 0 and empty.schema == result.schema
+
+
 def test_duplicate_keys_are_rejected_even_without_matches(inputs):
     decisions, versions = inputs
     later = decisions.set_column(2, "decision_at", pa.array([_instant(8, 10)]))
@@ -246,10 +333,27 @@ def test_invalid_keys_identify_the_field(inputs, side, name, column):
         data.join_point_in_time(*tables, feature_columns=["value"])
 
 
-@pytest.mark.parametrize("age", [True, False, -1, 1.5, "1"])
+@pytest.mark.parametrize(
+    "age",
+    [
+        True,
+        False,
+        -1,
+        1.5,
+        "1",
+        np.timedelta64(2, "D"),
+        np.timedelta64(48, "h"),
+        np.timedelta64("NaT", "D"),
+    ],
+)
 def test_invalid_age(inputs, age):
     with pytest.raises(ValueError, match="max_age_days"):
         data.join_point_in_time(*inputs, feature_columns=["value"], max_age_days=age)
+
+
+def test_numpy_integer_age(inputs):
+    result = data.join_point_in_time(*inputs, feature_columns=["value"], max_age_days=np.int64(0))
+    assert result["value"].to_pylist() == [1]
 
 
 @pytest.mark.parametrize(

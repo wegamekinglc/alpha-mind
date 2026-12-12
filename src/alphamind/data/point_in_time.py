@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections.abc import Sequence
+from itertools import groupby
 from numbers import Integral
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
@@ -95,6 +97,36 @@ def _matching_rows(decisions, versions, max_age_days):
     return pa.array(matches, type=pa.int64())
 
 
+def _take_column(column: pa.ChunkedArray, indices: pa.Array):
+    if indices.null_count == len(indices):
+        return pa.nulls(len(indices), type=column.type)
+    try:
+        return column.take(indices)
+    except pa.ArrowInvalid:
+        # Unifying dictionaries, including nested ones, can overflow their index type.
+        if column.num_chunks < 2 or not (
+            pa.types.is_dictionary(column.type) or pa.types.is_nested(column.type)
+        ):
+            raise
+    except pa.ArrowNotImplementedError:
+        # Some Arrow types, including string views, have no take kernel.
+        pass
+
+    # Consecutive source rows have the same offset from their output positions.
+    # Slicing those runs retains the original chunks and their dictionaries.
+    offsets = pc.subtract(indices, np.arange(len(indices), dtype=np.int64))
+    chunks = []
+    start = 0
+    for offset, run in groupby(offsets.to_pylist()):
+        length = sum(1 for _ in run)
+        if offset is None:
+            chunks.append(pa.nulls(length, type=column.type))
+        else:
+            chunks.extend(column.slice(start + offset, length).chunks)
+        start += length
+    return pa.chunked_array(chunks, type=column.type)
+
+
 def join_point_in_time(
     decisions: TableInput,
     versions: TableInput,
@@ -120,7 +152,9 @@ def join_point_in_time(
     ):
         raise ValueError("feature_columns must be an ordered sequence of distinct non-empty names")
     if max_age_days is not None and (
-        isinstance(max_age_days, bool) or not isinstance(max_age_days, Integral) or max_age_days < 0
+        isinstance(max_age_days, (bool, np.timedelta64))
+        or not isinstance(max_age_days, Integral)
+        or max_age_days < 0
     ):
         raise ValueError("max_age_days must be a nonnegative integer or None")
 
@@ -145,8 +179,7 @@ def join_point_in_time(
         "observation_date", version_keys["observation_date"].cast(pa.date32())
     )
     selected = selected.append_column("available_at", version_keys["available_at"].cast(_UTC_NS))
-    matched = selected.take(indices)
     result = decisions
-    for field, column in zip(matched.schema, matched.columns):
-        result = result.append_column(field.with_nullable(True), column)
+    for field, column in zip(selected.schema, selected.columns):
+        result = result.append_column(field.with_nullable(True), _take_column(column, indices))
     return result

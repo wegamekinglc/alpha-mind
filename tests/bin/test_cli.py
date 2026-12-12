@@ -3,6 +3,7 @@ import math
 import shutil
 import subprocess
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -245,7 +246,30 @@ def test_rank_transaction_cost_uses_actual_turnover():
     assert net["transaction_cost"][0].as_py() == gross["turn_over"][0].as_py() * 0.001
 
 
-@pytest.mark.parametrize("bps", [True, False, "10", -1, math.nan, math.inf, -math.inf, 10**400])
+@pytest.mark.parametrize("bps", [np.int64(10), np.float32(10.5)])
+def test_rank_transaction_cost_numpy_rates(fee_inputs, bps):
+    from alphamind.api import run_rank_backtest
+
+    returns, _ = run_rank_backtest(*fee_inputs, top_n=1, transaction_cost_bps=bps)
+    rate = float(bps) / 10_000
+    assert returns["transaction_cost"].to_pylist() == [rate, 2 * rate]
+
+
+@pytest.mark.parametrize(
+    "bps",
+    [
+        True,
+        False,
+        "10",
+        -1,
+        math.nan,
+        math.inf,
+        -math.inf,
+        10**400,
+        np.timedelta64(10, "ns"),
+        np.timedelta64("NaT", "ns"),
+    ],
+)
 def test_invalid_transaction_cost_bps(fee_inputs, bps):
     from alphamind.api import run_rank_backtest
 
