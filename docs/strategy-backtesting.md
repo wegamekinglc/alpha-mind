@@ -213,7 +213,11 @@ write_parquet(positions, "backtest_positions.parquet")
 
 ## Intraday bar backtesting
 
-`run_intraday_backtest(bars, targets, *, transaction_cost_bps=0.0)` accepts Arrow tables, record batches, or batch readers. It returns `(performance, positions)` as Arrow tables.
+`run_intraday_backtest(bars, targets, *, transaction_cost_bps=0.0, return_fills=False)`
+accepts Arrow tables, record batches, batch readers or objects whose
+`to_pyarrow()` returns one of these. By default it returns
+`(performance, positions)` as Arrow tables. Set `return_fills=True` to
+include [intraday fills](#intraday-fills) as a third table.
 
 | Input | Required columns |
 | --- | --- |
@@ -226,7 +230,13 @@ The ordered timestamps in `bars` define the simulation clock. A target available
 
 Targets at each signal timestamp form a complete portfolio snapshot. Any previously held security omitted from the snapshot is liquidated, and a snapshot of zero weights can close the entire portfolio. Between rebalances, the portfolio carries the same quantities and cash. A missing price for a held security or a nonzero target raises `ValueError`. Unheld securities may have sparse bars. An empty targets table with the required schema produces a cash-only run.
 
-The simulation starts with cash and a NAV of `1.0`. Rebalancing sizes target exposures using the portfolio's opening NAV before costs. Turnover is the sum of absolute traded notionals divided by that NAV. The proportional fee is `turn_over * transaction_cost_bps / 10_000` in the same units. The portfolio marks holdings to market at each close and raises `ValueError` if NAV cannot remain finite and positive. Negative weights and exposures above NAV are allowed under a cash accounting model without financing or borrow fees. Fills assume sufficient liquidity at the supplied open and use a single proportional cost. Market-specific order, liquidity, and settlement rules are outside this model.
+The simulation starts with cash and a NAV of `1.0`. Rebalancing sizes target
+exposures using the portfolio's opening NAV before costs. Turnover is the
+sum of absolute traded notionals divided by that NAV. Supply a finite,
+nonnegative `transaction_cost_bps`. The cost as a fraction of opening NAV is
+`turn_over * transaction_cost_bps / 10_000`.
+
+The portfolio marks holdings to market at each close and raises `ValueError` if NAV cannot remain finite and positive. Negative weights and exposures above NAV are allowed under a cash accounting model without financing or borrow fees. Fills assume sufficient liquidity at the supplied open and use a single proportional cost. Market-specific order, liquidity, and settlement rules are outside this model.
 
 | Output | Columns |
 | --- | --- |
@@ -259,15 +269,53 @@ assert abs(performance["nav"][-1].as_py() - 1.0995) < 1e-12
 assert positions.num_rows == 2
 ```
 
-Load stored bars and targets with `read_parquet` and save either output with `write_parquet`. Preserve the timestamp timezone in the Parquet schema. Generate target weights upstream from factors, prices, and risk exposures that were available at the signal time. The daily SQL strategy and its model-training pipeline use their existing trading-date schedule. See [Arrow and files](arrow-data.md) for Parquet usage.
+Load stored bars and targets with `read_parquet` and save each output with `write_parquet`. Preserve the timestamp timezone in the Parquet schema. Generate target weights upstream from factors, prices, and risk exposures that were available at the signal time. The daily SQL strategy and its model-training pipeline use their existing trading-date schedule. See [Arrow and files](arrow-data.md) for Parquet usage.
 
 For daily performance, assign each closing timestamp to its trading session and compound the net simple returns as `prod(1 + r) - 1`, where `r` is the series of bar returns. For risk attribution, align security returns and exposures by full timestamp and code before passing them to the existing Arrow analysis functions, which expect the time key to be named `trade_date`. To reconcile with the reported bar return, calculate P&L up to the open using the incoming holdings and P&L from the open to the close using the post-trade holdings. Divide both contributions and the fee by the previous closing NAV. See [Performance, turnover, and risk attribution](performance-attribution.md).
 
+### Intraday fills
+
+Both the Arrow and SQL functions accept the keyword-only boolean
+`return_fills`. Other types raise `ValueError`. With `True` the result is
+`(performance, positions, fills)`. The first two tables are unchanged.
+
+Each fill records one nonzero net trade per security at the **open** of
+the execution bar. Use that bar's **end** label to join fills to performance.
+For example, a signal at 09:31 that trades at the open of the bar ending at
+09:32 has `signal_timestamp` 09:31 and `timestamp` 09:32.
+
+| Column in output order | Arrow type | Meaning |
+| --- | --- | --- |
+| `timestamp` | `timestamp[ns, tz=UTC]` | End of the execution bar |
+| `signal_timestamp` | `timestamp[ns, tz=UTC]` | End of the previous supplied bar, when the target became available |
+| `code` | `string` | Security traded |
+| `fill_price` | `float64` | Security's opening price on the execution bar |
+| `quantity_delta` | `float64` | Signed quantity traded, `notional_delta / fill_price` |
+| `notional_delta` | `float64` | Signed trade amount, `target_weight * open_nav - incoming_quantity * fill_price` |
+| `open_nav` | `float64` | Portfolio NAV at the open before trades and fees, shared by every fill on the bar |
+| `fee` | `float64` | Nonnegative fee amount, `abs(notional_delta) * (transaction_cost_bps / 10_000)` |
+
+Rows are unique and sorted by `(timestamp, code)` ascending. Buys and short
+covers have positive deltas. Sales and short sales have negative deltas.
+A reversal produces one net trade. An omitted holding has target weight zero.
+The replay skips only exact zeros, so small floating-point residuals can
+produce fills.
+
+A signal can appear in `performance` without generating a trade. Bars with
+no trades and signals that expire at the end of the replay generate no fill
+rows. An empty `fills` table retains the full schema above. See
+[Reconcile intraday fills](performance-attribution.md#reconcile-intraday-fills)
+for an example that recovers turnover and costs from the individual trades.
+
 ## Intraday backtesting from databases
 
-`run_sql_intraday_backtest(engine, start, end, *, strategy_id, bar_set_id=1, transaction_cost_bps=0.0)` reads bars and precomputed target weights from the selected backend and runs the same intraday simulation as `run_intraday_backtest`. The result contains the same Arrow performance and closing-position tables.
+`run_sql_intraday_backtest(engine, start, end, *, strategy_id, bar_set_id=1, transaction_cost_bps=0.0, return_fills=False)`
+reads bars and precomputed target weights from the selected backend and runs
+the same simulation as `run_intraday_backtest`. The default result contains
+the performance and closing-position tables. With `return_fills=True`, replay
+computes the third table from the selected data without additional SQL tables.
 
-The selected bars and targets both lie in the inclusive `[start, end]` range. The simulation begins in cash at the first bar in that range, with NAV of `1.0`. Include the next bar in the range to execute a target from the preceding bar. A target on the final selected bar expires, even when the database contains later bars. When both inputs for the range are empty, the performance and positions tables have zero rows and retain their schemas.
+The selected bars and targets both lie in the inclusive `[start, end]` range. The simulation begins in cash at the first bar in that range, with NAV of `1.0`. Include the next bar in the range to execute a target from the preceding bar. A target on the final selected bar expires, even when the database contains later bars. When both inputs for the range are empty, all requested tables have zero rows and retain their schemas.
 
 Set `ALPHAMIND_MYSQL_URI`, `ALPHAMIND_POSTGRES_URI`, or `ALPHAMIND_CLICKHOUSE_URI` to an empty development database. Enable the `clickhouse` extra for ClickHouse. The example runs for each configured backend, creates the intraday tables, writes two bars and one target, then checks the net closing NAV after a five-basis-point fee. See [Database Engines](databases.md) for connection settings.
 
@@ -298,28 +346,38 @@ def replay(engine):
     engine.create_intraday_tables()
     engine.write_intraday_bars(bars, bar_set_id=10, mode="upsert")
     engine.write_intraday_targets(targets, strategy_id=1, bar_set_id=10, mode="upsert")
-    performance, positions = run_sql_intraday_backtest(
-        engine, start, end, strategy_id=1, bar_set_id=10, transaction_cost_bps=5.0
+    performance, positions, fills = run_sql_intraday_backtest(
+        engine,
+        start,
+        end,
+        strategy_id=1,
+        bar_set_id=10,
+        transaction_cost_bps=5.0,
+        return_fills=True,
     )
     assert performance["signal_timestamp"].to_pylist() == [None, start]
     assert abs(performance["nav"][-1].as_py() - 1.0495) < 1e-12
     assert positions.num_rows == 1
-    return performance, positions
+    assert fills["timestamp"].to_pylist() == [end]
+    assert fills["signal_timestamp"].to_pylist() == [start]
+    assert fills["fill_price"].to_pylist() == [100.0]
+    assert fills["fee"].to_pylist() == [0.0005]
+    return performance, positions, fills
 
 
 if "ALPHAMIND_MYSQL_URI" in os.environ:
     with MySQLEngine(os.environ["ALPHAMIND_MYSQL_URI"], factor_tables=[]) as engine:
-        mysql_performance, mysql_positions = replay(engine)
+        mysql_performance, mysql_positions, mysql_fills = replay(engine)
 
 if "ALPHAMIND_POSTGRES_URI" in os.environ:
     with PostgresEngine(os.environ["ALPHAMIND_POSTGRES_URI"], factor_tables=[]) as engine:
-        postgres_performance, postgres_positions = replay(engine)
+        postgres_performance, postgres_positions, postgres_fills = replay(engine)
 
 if "ALPHAMIND_CLICKHOUSE_URI" in os.environ:
     from alphamind.data.engines.sqlengine.clickhouse import SqlEngine as ClickHouseEngine
 
     with ClickHouseEngine(os.environ["ALPHAMIND_CLICKHOUSE_URI"]) as engine:
-        clickhouse_performance, clickhouse_positions = replay(engine)
+        clickhouse_performance, clickhouse_positions, clickhouse_fills = replay(engine)
 ```
 
 Choose a `bar_set_id` matching the bar grid and a `strategy_id` matching the target series you intend to replay. See [Intraday bar and target storage](databases.md#intraday-bar-and-target-storage) for model names, write modes, and Arrow reads.

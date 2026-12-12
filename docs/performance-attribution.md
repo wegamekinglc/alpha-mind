@@ -49,6 +49,83 @@ sum(abs(current_weight - previous_weight))
 
 Use one row per date and security. The Arrow result has one row per date, in chronological order. The first period is measured against an empty portfolio, and securities that disappear or appear are assigned zero weight as needed. Executors use the same full L1 convention.
 
+## Reconcile intraday fills
+
+Request [intraday fills](strategy-backtesting.md#intraday-fills) with
+`return_fills=True` on either replay function. Group trades by `timestamp`,
+the execution bar's end label. Amounts and fees use units of initial NAV
+(1.0). Divide each bar's totals by its shared **pre-fee opening NAV** to
+recover the fractions in `performance`.
+
+| Performance column | Calculation for each execution bar |
+| --- | --- |
+| `turn_over` | `sum(abs(notional_delta)) / open_nav` |
+| `transaction_cost` | `sum(fee) / open_nav` |
+
+Bars without fills contribute zero to both columns. Keep those bars when
+aligning the totals. The net simple `return` uses the previous **closing**
+NAV as its denominator. A price gap can change the value of the incoming
+holdings before the trades execute.
+
+In this example, the first signal buys A and the second switches to B.
+The last signal expires. The same targets run twice at five basis points,
+first at constant prices and then with A opening at 120 on the last bar.
+
+```python
+from datetime import datetime, timezone
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
+
+from alphamind.api import run_intraday_backtest
+
+
+def reconcile(performance, fills):
+    trades = fills.append_column("traded", pc.abs(fills["notional_delta"]))
+    totals = trades.group_by("timestamp").aggregate(
+        [("traded", "sum"), ("fee", "sum"), ("open_nav", "min"), ("open_nav", "max")]
+    )
+    nav = totals["open_nav_min"]
+    assert nav.equals(totals["open_nav_max"])
+    assert np.all(nav.to_numpy() > 0)
+    rows = pc.index_in(performance["timestamp"], value_set=totals["timestamp"])
+    for amount, metric in [("traded_sum", "turn_over"), ("fee_sum", "transaction_cost")]:
+        fractions = pc.divide(totals[amount], nav)
+        expected = pc.fill_null(pc.take(fractions, rows), 0.0)
+        np.testing.assert_allclose(performance[metric], expected, rtol=0, atol=1e-12)
+
+
+times = [datetime(2026, 12, 7, 1, minute, tzinfo=timezone.utc) for minute in (31, 32, 33)]
+targets = pa.table({"timestamp": times, "code": ["A", "B", "A"], "weight": [1.0] * 3})
+for last_open, sale, purchase, final_nav in [
+    (100.0, -1.0, 0.9995, 0.99850025),
+    (120.0, -1.2, 1.1995, 1.19830025),
+]:
+    bars = pa.table(
+        {
+            "timestamp": [t for t in times for _ in range(2)],
+            "code": ["A", "B"] * 3,
+            "open": [100.0] * 4 + [last_open, 100.0],
+            "close": [100.0] * 6,
+        }
+    )
+    performance, positions, fills = run_intraday_backtest(
+        bars, targets, transaction_cost_bps=5, return_fills=True
+    )
+    assert fills["code"].to_pylist() == ["A", "A", "B"]
+    assert fills["timestamp"].to_pylist() == [times[1], times[2], times[2]]
+    assert fills["signal_timestamp"].to_pylist() == [times[0], times[1], times[1]]
+    np.testing.assert_allclose(fills["notional_delta"], [1.0, sale, purchase], rtol=0, atol=1e-12)
+    assert abs(performance["nav"][-1].as_py() - final_nav) < 1e-12
+    reconcile(performance, fills)
+```
+
+In the gap case, A's sale brings in 1.2 and the portfolio spends 1.1995
+on B. The last bar's turnover is `2.3995 / 1.1995` and its cost fraction
+is `0.00119975 / 1.1995`. The previous close was 0.9995, so the net bar
+return is `1.19830025 / 0.9995 - 1`.
+
 ## Security-level risk attribution
 
 ```python

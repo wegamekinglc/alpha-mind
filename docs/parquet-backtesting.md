@@ -34,30 +34,67 @@ too few finite scores, or a selected security with missing or non-finite
 selection do not affect settlement.
 
 Supply each selected security's forward **log return** `dx` from `trade_date`
-through that period's `period_end`. Portfolio settlement converts the
-individual returns to simple returns, weights them, and converts back to a
-log return using `log1p(sum(weight * expm1(dx)))`. For example, gains of
-20% and losses of 10% with equal weights give `log(1.05)`. The implementation
-uses the equivalent stable log-mean-exp calculation. Holdings execute at
-their target weights with no costs. Turnover is the sum of absolute weight
-changes over the union of the old and new securities, using zero weight for
-an absent holding. The first portfolio starts from cash and has turnover 1.
+through that period's `period_end`. The gross portfolio log return is
+`log1p(sum(weight * expm1(dx)))`. For example, gains of 20% and losses of 10%
+with equal weights give `log(1.05)`. The implementation uses the equivalent
+stable log-mean-exp calculation.
+
+## Target turnover and transaction costs
+
+The portfolio starts in cash. Turnover is the sum of absolute changes in
+target weights over the union of the previous and new holdings. An absent
+security has weight zero. The initial purchase has turnover 1. Switching
+entirely from A to B has turnover 2 because both the sale and purchase count.
+This calculation ignores price drift between decisions. The final
+`period_end` settles the last return without an extra liquidation.
+
+Pass `transaction_cost_bps` by keyword to charge basis points per unit of
+turnover. Use a finite, nonnegative number representable as a float.
+Invalid rates, including booleans and Python strings, raise `ValueError`.
+
+| Rate | Meaning of `return` | Extra columns in `returns` |
+| --- | --- | --- |
+| Omitted or `None` | Gross log return | None |
+| Explicit `0` | Equal to the gross log return | `gross_return`, `transaction_cost` (zero) |
+| Positive | Net log return | `gross_return`, `transaction_cost` |
+
+The fee is a fraction of the period's starting NAV. Deduct it from the
+gross growth factor before taking the logarithm.
+
+```text
+transaction_cost = turn_over * (transaction_cost_bps / 10_000)
+return = log(exp(gross_return) - transaction_cost)
+```
+
+The implementation evaluates this formula in the log domain and preserves
+the gross return exactly when the cost is zero. A negative net log return
+is valid. A zero or negative growth factor after fees raises `ValueError`
+with the decision's `trade_date`.
+
+## Arrow outputs
+
+The function returns `(returns, positions)`. Fees leave the selected
+securities, weights and turnover unchanged.
 
 | Arrow result | Columns | Ordering |
 | --- | --- | --- |
-| `returns` | `trade_date`, `period_end`, `return`, `turn_over` | One row per decision, ascending by `trade_date` |
+| `returns` | `trade_date`, `period_end`, `return`, `turn_over`, followed by `gross_return`, `transaction_cost` when a rate is supplied | One row per decision, ascending by `trade_date` |
 | `positions` | `trade_date`, `code`, `weight` | Selected holdings, ascending by `(trade_date, code)` |
 
 Both date columns use `timestamp[us, tz=UTC]`, `code` is `string`, and
-return, turnover, and weight columns are `float64`. `trade_date` marks the
+all numerical columns are `float64`. `trade_date` marks the
 decision in both tables. `period_end` marks when that period's return is
 realized.
 
 ## CLI and output publication
 
+Use `--transaction-cost-bps 10` for ten basis points per unit of turnover.
+Omit the option for four return columns or pass `0` for six columns with
+zero fees.
+
 ```bash
 uv run alphamind backtest-parquet --panel panel.parquet \
-    --schedule schedule.parquet --top-n 2 --output rank-results
+    --schedule schedule.parquet --top-n 2 --transaction-cost-bps 10 --output rank-results
 ```
 
 The CLI reads the same input schema and publishes `returns.parquet` and
@@ -70,10 +107,14 @@ and Linux environments without that support. The Python API can compute both
 tables on any platform where Alpha-Mind runs. You can save them with Arrow I/O
 using your application's publication requirements.
 
-Successful publication exits with status 0. CLI usage errors exit with status
-2. Input, backtest, or publication errors exit with status 1 and a message on
-stderr. An ordinary failure cleans up staged files, preserves any existing
-destination, and leaves no partial result at the target path.
+Successful publication exits with status 0. A missing option value or a
+value that cannot be parsed as a float is a usage error (exit 2). Input,
+backtest and publication errors exit with status 1. For a parsed negative
+or nonfinite rate, stderr identifies `transaction_cost_bps`. For a nonpositive
+net growth factor, it identifies the decision date. Both diagnostics start
+with `backtest-parquet: run rank backtest:`. An ordinary failure cleans up
+staged files, preserves any existing destination and leaves no partial result.
 
-See the [two-period example](../examples/parquet_demo/README.md#backtest-your-own-ranked-panel)
-for a panel and schedule you can run through both entry points.
+The Parquet demo includes a [two-period ranking example](../examples/parquet_demo/README.md#backtest-your-own-ranked-panel)
+and a [fee example](../examples/parquet_demo/README.md#compare-gross-and-net-ranked-returns)
+that compares both output files with the Python results.

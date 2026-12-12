@@ -203,6 +203,66 @@ Choose a new output directory on each run. The command publishes
 date rules, and the log-return calculation, see
 [Ranked backtesting with Parquet](../../docs/parquet-backtesting.md).
 
+## Compare gross and net ranked returns
+
+This standalone example starts in cash, buys A, then sells A to buy B.
+All security returns are zero, so the change in NAV comes entirely from
+[transaction costs](../../docs/parquet-backtesting.md#target-turnover-and-transaction-costs).
+The two decisions have turnover 1 and 2. At 10 basis points per unit of
+turnover, the portfolio retains `0.999 * 0.998 = 0.997002` of its initial NAV.
+
+```python
+from math import exp
+
+import pyarrow as pa
+
+from alphamind.api import run_rank_backtest
+from alphamind.data import write_parquet
+
+first, second, end = "2026-12-07", "2026-12-08", "2026-12-09"
+panel = pa.table(
+    {
+        "trade_date": [first, first, second, second],
+        "code": ["A", "B", "A", "B"],
+        "score": [2, 1, 1, 2],
+        "dx": [0.0] * 4,
+    }
+)
+schedule = pa.table({"trade_date": [first, second], "period_end": [second, end]})
+gross, holdings = run_rank_backtest(panel, schedule, top_n=1)
+net, positions = run_rank_backtest(panel, schedule, top_n=1, transaction_cost_bps=10)
+assert positions.equals(holdings)
+assert positions["code"].to_pylist() == ["A", "B"]
+assert net.column_names == gross.column_names + ["gross_return", "transaction_cost"]
+assert net["gross_return"].equals(gross["return"])
+assert net["turn_over"].to_pylist() == [1.0, 2.0]
+assert net["transaction_cost"].to_pylist() == [0.001, 0.002]
+assert abs(exp(sum(net["return"].to_pylist())) - 0.997002) < 1e-12
+
+write_parquet(panel, "rank-costs/panel.parquet")
+write_parquet(schedule, "rank-costs/schedule.parquet")
+```
+
+From the same working directory, run the installed CLI on Linux with a
+fresh output path. The command below produces six return columns. An
+explicit zero keeps all six columns and charges no fees. Omitting the
+option restores the original four columns with gross log returns.
+
+```bash
+uv run alphamind backtest-parquet --panel rank-costs/panel.parquet \
+    --schedule rank-costs/schedule.parquet --top-n 1 --transaction-cost-bps 10 \
+    --output rank-costs/net
+```
+
+Back in the same Python session, compare both published tables.
+
+```python
+from alphamind.data import read_parquet
+
+assert read_parquet("rank-costs/net/returns.parquet").equals(net)
+assert read_parquet("rank-costs/net/positions.parquet").equals(positions)
+```
+
 ## Using your own Parquet data
 
 The full demo command regenerates all inputs. To use your own panel, write the input files and call the downstream stage functions from your own driver. For delayed or revised features, [align releases](#align-releases-before-ranking) before writing the panel and keep the release history separately.

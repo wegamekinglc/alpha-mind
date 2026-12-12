@@ -146,9 +146,9 @@ The common model interface is `fit(x, y)`, `predict(x)`, `score(x, y)`, and `ic(
 | Module | API |
 | --- | --- |
 | `alphamind.strategy.strategy` | `RunningSetting`, `Strategy` |
-| `alphamind.strategy`, `alphamind.api` | `run_rank_backtest(panel, schedule, *, top_n)` |
-| `alphamind.strategy.intraday` | `run_intraday_backtest(bars, targets, *, transaction_cost_bps=0.0)` |
-| `alphamind.strategy.intraday` | `run_sql_intraday_backtest(engine, start, end, *, strategy_id, bar_set_id=1, transaction_cost_bps=0.0)` |
+| `alphamind.strategy`, `alphamind.api` | `run_rank_backtest(panel, schedule, *, top_n, transaction_cost_bps=None)` |
+| `alphamind.strategy.intraday`, `alphamind.api` | `run_intraday_backtest(bars, targets, *, transaction_cost_bps=0.0, return_fills=False)` |
+| `alphamind.strategy.intraday`, `alphamind.api` | `run_sql_intraday_backtest(engine, start, end, *, strategy_id, bar_set_id=1, transaction_cost_bps=0.0, return_fills=False)` |
 | `alphamind.exceptions.exceptions` | `PortfolioBuilderException` |
 | `alphamind.benchmarks.runner` | `run_case`, `run_suite`, `WORKLOADS` |
 | `alphamind.bin.cli` | `main` with subcommands `initdb` and `backtest-parquet` |
@@ -159,9 +159,16 @@ policy. `Strategy.run(setting, return_diagnostics=True)` returns
 `(returns, positions, diagnostics)` as Arrow tables. See
 [Strategy backtesting](strategy-backtesting.md#turnover-limits-and-solver-failure).
 
-`run_intraday_backtest` is also available from `alphamind.api`. It returns Arrow performance and positions tables for timezone-aware bars and precomputed target weights. See [Intraday bar backtesting](strategy-backtesting.md#intraday-bar-backtesting).
+`run_rank_backtest` returns Arrow tables for returns and positions. Supplying
+`transaction_cost_bps` or the CLI's `--transaction-cost-bps`, including zero,
+reports net log returns and adds `gross_return` and `transaction_cost`. See
+[Ranked turnover and costs](parquet-backtesting.md#target-turnover-and-transaction-costs).
 
-`run_sql_intraday_backtest` is available from `alphamind.api`. It reads the requested range from a MySQL, PostgreSQL, or ClickHouse engine and returns the same Arrow outputs. See [Intraday backtesting from databases](strategy-backtesting.md#intraday-backtesting-from-databases).
+[Intraday bar backtesting](strategy-backtesting.md#intraday-bar-backtesting)
+and [SQL replay](strategy-backtesting.md#intraday-backtesting-from-databases)
+return `(performance, positions)` as Arrow tables. Set `return_fills=True`
+on either function to append a third table of
+[per-security fills](strategy-backtesting.md#intraday-fills).
 
 Command-line entry points are `alphamind` and `alphamind-benchmarks`. See
 [Ranked backtesting with Parquet](parquet-backtesting.md) for the ranking API
