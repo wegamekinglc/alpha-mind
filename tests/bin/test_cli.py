@@ -84,14 +84,14 @@ def require_atomic_publication(tmp_path):
         raise
 
 
-def rank_command(directory, panel, schedule, top_n, *, output=None):
+def rank_command(directory, panel, schedule, top_n, *, output=None, bps=None):
     directory.mkdir(exist_ok=True)
     panel_path = directory / "panel.parquet"
     schedule_path = directory / "schedule.parquet"
     pq.write_table(panel, panel_path)
     pq.write_table(schedule, schedule_path)
     output = output if output is not None else directory / "result"
-    return [
+    args = [
         "backtest-parquet",
         "--panel",
         str(panel_path),
@@ -101,21 +101,184 @@ def rank_command(directory, panel, schedule, top_n, *, output=None):
         str(top_n),
         "--output",
         str(output),
-    ], output
+    ]
+    if bps is not None:
+        args.extend(["--transaction-cost-bps", str(bps)])
+    return args, output
+
+
+@pytest.fixture
+def fee_inputs():
+    first, second, end = "2026-12-07", "2026-12-08", "2026-12-09"
+    panel = pa.table(
+        {
+            "trade_date": [first, first, second, second],
+            "code": ["A", "B"] * 2,
+            "score": [2, 1, 1, 2],
+            "dx": [0.0] * 4,
+        }
+    )
+    schedule = pa.table({"trade_date": [first, second], "period_end": [second, end]})
+    return panel, schedule
+
+
+def single_period(dx):
+    panel = pa.table({"trade_date": ["2026-12-07"], "code": ["A"], "score": [1], "dx": [dx]})
+    schedule = pa.table({"trade_date": ["2026-12-07"], "period_end": ["2026-12-08"]})
+    return panel, schedule
+
+
+def assert_installed_rank_result(args, output, returns, positions):
+    result = subprocess.run([shutil.which("alphamind"), *args], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert {p.name for p in output.iterdir()} == {"positions.parquet", "returns.parquet"}
+    assert pq.read_table(output / "returns.parquet").equals(returns)
+    assert pq.read_table(output / "positions.parquet").equals(positions)
+    assert not list(output.parent.glob(".alphamind-rank-*"))
+
+
+@pytest.mark.parametrize("bps", [None, 0, 10])
+def test_rank_transaction_cost_and_holdings(tmp_path, fee_inputs, bps, request):
+    from alphamind.api import run_rank_backtest
+    from alphamind.strategy import run_rank_backtest as rank
+
+    panel, schedule = fee_inputs
+    gross, holdings = rank(panel, schedule, top_n=1)
+    returns, positions = run_rank_backtest(
+        panel.to_reader(), schedule, top_n=1, transaction_cost_bps=bps
+    )
+    assert positions.equals(holdings)
+    assert positions["code"].to_pylist() == ["A", "B"]
+    assert returns["turn_over"].to_pylist() == [1.0, 2.0]
+    assert gross.column_names == ["trade_date", "period_end", "return", "turn_over"]
+    if bps is None:
+        assert returns.equals(gross)
+    else:
+        assert returns.schema == gross.schema.append(pa.field("gross_return", pa.float64())).append(
+            pa.field("transaction_cost", pa.float64())
+        )
+        assert returns["gross_return"].equals(gross["return"])
+        costs = [bps / 10_000, 2 * bps / 10_000]
+        assert returns["transaction_cost"].to_pylist() == costs
+        net = returns["return"].to_pylist()
+        assert net == pytest.approx([math.log1p(-c) for c in costs], rel=0, abs=1e-12)
+        assert math.exp(sum(net)) == pytest.approx(0.997002 if bps else 1.0, rel=0, abs=1e-12)
+
+    request.getfixturevalue("require_atomic_publication")
+    args, output = rank_command(tmp_path, panel, schedule, 1, bps=bps)
+    assert_installed_rank_result(args, output, returns, positions)
+
+
+@pytest.mark.parametrize(
+    "bps, dx, expected",
+    [
+        (1250, -2.0794415416798357, -38.32972342083419),
+        (1250, -2.0794415416798353, -37.08872902780856),
+        (10000, 1e-20, -46.051701859880914),
+        (10, math.log1p(0.001) - 1e-14, -1.00101e-14),
+        (10, math.log1p(0.001) + 1e-14, 1.00100e-14),
+        (10, 1000.0, 1000.0),
+        (0, -1000.0, -1000.0),
+    ],
+)
+def test_rank_transaction_cost_precision(tmp_path, bps, dx, expected, request):
+    from alphamind.api import run_rank_backtest
+
+    panel, schedule = single_period(dx)
+    returns, positions = run_rank_backtest(panel, schedule, top_n=1, transaction_cost_bps=bps)
+    assert returns["turn_over"].to_pylist() == [1.0]
+    assert returns["gross_return"].to_pylist() == [dx]
+    assert returns["transaction_cost"].to_pylist() == [bps / 10_000]
+    actual = returns["return"][0].as_py()
+    assert actual == pytest.approx(expected, rel=0, abs=1e-12)
+    assert actual * expected > 0
+    if bps == 0:
+        assert actual == dx
+
+    request.getfixturevalue("require_atomic_publication")
+    args, output = rank_command(tmp_path, panel, schedule, 1, bps=bps)
+    assert_installed_rank_result(args, output, returns, positions)
+
+
+@pytest.mark.parametrize(
+    "bps, dx, day",
+    [
+        (1250, -2.079441541679836, "2026-12-07"),
+        (10000, 0.0, "2026-12-07"),
+        (10, -1000.0, "2026-12-07"),
+        (5000, None, "2026-12-08"),
+        (10000, None, "2026-12-07"),
+    ],
+)
+def test_rank_transaction_cost_nonpositive_multiplier(tmp_path, fee_inputs, bps, dx, day):
+    from alphamind.api import run_rank_backtest
+
+    panel, schedule = fee_inputs if dx is None else single_period(dx)
+    args, output = rank_command(tmp_path, panel, schedule, 1, bps=bps)
+    result = subprocess.run([shutil.which("alphamind"), *args], capture_output=True, text=True)
+    assert result.returncode == 1, result.stderr
+    assert "backtest-parquet: run rank backtest:" in result.stderr
+    assert day in result.stderr
+    assert not output.exists()
+    assert not list(tmp_path.glob(".alphamind-rank-*"))
+    with pytest.raises(ValueError, match=day):
+        run_rank_backtest(panel, schedule, top_n=1, transaction_cost_bps=bps)
+
+
+def test_rank_transaction_cost_zero_turnover(rank_inputs):
+    from alphamind.api import run_rank_backtest
+
+    returns, _ = run_rank_backtest(*rank_inputs, top_n=2, transaction_cost_bps=10)
+    assert returns["turn_over"].to_pylist() == [1.0, 0.0]
+    assert returns["transaction_cost"].to_pylist() == [0.001, 0.0]
+    assert returns["return"][1] == returns["gross_return"][1]
+
+
+def test_rank_transaction_cost_uses_actual_turnover():
+    from alphamind.api import run_rank_backtest
+
+    panel, schedule = single_period(0.0)
+    panel = pa.concat_tables([panel] * 6).set_column(1, "code", pa.array(list("ABCDEF")))
+    gross, _ = run_rank_backtest(panel, schedule, top_n=6)
+    net, _ = run_rank_backtest(panel, schedule, top_n=6, transaction_cost_bps=10)
+    assert net["turn_over"].equals(gross["turn_over"])
+    assert net["transaction_cost"][0].as_py() == gross["turn_over"][0].as_py() * 0.001
+
+
+@pytest.mark.parametrize("bps", [True, False, "10", -1, math.nan, math.inf, -math.inf, 10**400])
+def test_invalid_transaction_cost_bps(fee_inputs, bps):
+    from alphamind.api import run_rank_backtest
+
+    with pytest.raises(ValueError, match="transaction_cost_bps"):
+        run_rank_backtest(*fee_inputs, top_n=1, transaction_cost_bps=bps)
+
+
+@pytest.mark.parametrize("value", ["-1", "nan", "inf", "-inf", "abc", None])
+def test_invalid_transaction_cost_cli(tmp_path, fee_inputs, value):
+    args, output = rank_command(tmp_path, *fee_inputs, 1)
+    option = "--transaction-cost-bps"
+    args.append(option if value is None else f"{option}={value}")
+    result = subprocess.run([shutil.which("alphamind"), *args], capture_output=True, text=True)
+    if value in ("abc", None):
+        assert result.returncode == 2
+        assert "usage:" in result.stderr and option in result.stderr
+    else:
+        assert result.returncode == 1
+        assert "backtest-parquet: run rank backtest:" in result.stderr
+        assert "transaction_cost_bps" in result.stderr
+    assert not output.exists()
+    assert not list(tmp_path.glob(".alphamind-rank-*"))
 
 
 @pytest.mark.usefixtures("require_atomic_publication")
 def test_backtest_parquet_installed_cli_and_settlement(tmp_path, rank_inputs):
     panel, schedule = rank_inputs
     args, output = rank_command(tmp_path, panel, schedule, 1)
-    result = subprocess.run([shutil.which("alphamind"), *args], capture_output=True, text=True)
-    assert result.returncode == 0, result.stderr
 
     from alphamind.api import run_rank_backtest
 
     returns, positions = run_rank_backtest(panel, schedule, top_n=1)
-    assert pq.read_table(output / "positions.parquet").equals(positions)
-    assert pq.read_table(output / "returns.parquet").equals(returns)
+    assert_installed_rank_result(args, output, returns, positions)
     assert positions["code"].to_pylist() == ["000001", "000002"]
     assert returns["turn_over"].to_pylist() == [1.0, 2.0]
     assert returns["period_end"][-1].as_py().isoformat() == "2026-01-09T00:00:00+00:00"
@@ -248,11 +411,14 @@ def test_rank_python_input_validation_and_arrow_boundaries(rank_inputs):
     assert expected[1]["code"].to_pylist() == ["000001", "000002"] * 2
 
 
+@pytest.mark.parametrize("bps", [None, 10])
 @pytest.mark.parametrize("boundary", ["write", "publish", "unsupported"])
-def test_backtest_parquet_staging_failure(tmp_path, rank_inputs, monkeypatch, capsys, boundary):
+def test_backtest_parquet_staging_failure(
+    tmp_path, rank_inputs, monkeypatch, capsys, boundary, bps
+):
     from alphamind.bin import cli
 
-    args, output = rank_command(tmp_path, *rank_inputs, 1)
+    args, output = rank_command(tmp_path, *rank_inputs, 1, bps=bps)
     write_parquet = cli.write_parquet
     publish_calls = []
 
@@ -294,7 +460,9 @@ def test_backtest_parquet_staging_failure(tmp_path, rank_inputs, monkeypatch, ca
             patch.setattr(cli.os, "rename", unexpected_rename)
             patch.setattr(cli.os, "replace", unexpected_rename)
             assert_rank_error(
-                args, f"Atomic no-replace publication is unavailable for {output}", capsys
+                args,
+                f"publish output: Atomic no-replace publication is unavailable for {output}",
+                capsys,
             )
     else:
         monkeypatch.setattr(cli, "write_parquet", write)
@@ -306,13 +474,14 @@ def test_backtest_parquet_staging_failure(tmp_path, rank_inputs, monkeypatch, ca
     assert not list(tmp_path.glob(".alphamind-rank-*"))
 
 
+@pytest.mark.parametrize("bps", [None, 10])
 @pytest.mark.parametrize("when", ["initially-empty", "initially-populated", "during-publication"])
 def test_backtest_parquet_preserves_existing_destination(
-    tmp_path, rank_inputs, monkeypatch, capsys, when, request
+    tmp_path, rank_inputs, monkeypatch, capsys, when, request, bps
 ):
     from alphamind.bin import cli
 
-    args, output = rank_command(tmp_path, *rank_inputs, 1)
+    args, output = rank_command(tmp_path, *rank_inputs, 1, bps=bps)
     inode = None
 
     def create():
@@ -337,7 +506,8 @@ def test_backtest_parquet_preserves_existing_destination(
             cli, "write_parquet", lambda *_: pytest.fail("unexpected staging write")
         )
 
-    assert_rank_error(args, "Output already exists", capsys)
+    stage = "publish output" if when == "during-publication" else "validate output"
+    assert_rank_error(args, f"{stage}: Output already exists", capsys)
     assert output.stat().st_ino == inode
     if when == "initially-populated":
         assert {entry.name for entry in output.iterdir()} == {"sentinel"}
@@ -348,8 +518,9 @@ def test_backtest_parquet_preserves_existing_destination(
 
 
 @pytest.mark.usefixtures("require_atomic_publication")
+@pytest.mark.parametrize("bps", [None, 10])
 def test_backtest_parquet_concurrent_cli_writes_publish_one_result(
-    tmp_path, rank_inputs, monkeypatch, capsys
+    tmp_path, rank_inputs, monkeypatch, capsys, bps
 ):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
@@ -363,10 +534,12 @@ def test_backtest_parquet_concurrent_cli_writes_publish_one_result(
     other_panel = other_panel.set_column(3, "dx", pa.array([0.4] * panel.num_rows))
     cases = [panel, other_panel]
     args = [
-        rank_command(tmp_path / str(index), case, schedule, 1, output=output)[0]
+        rank_command(tmp_path / str(index), case, schedule, 1, output=output, bps=bps)[0]
         for index, case in enumerate(cases)
     ]
-    expected = [run_rank_backtest(case, schedule, top_n=1) for case in cases]
+    expected = [
+        run_rank_backtest(case, schedule, top_n=1, transaction_cost_bps=bps) for case in cases
+    ]
 
     ready = Barrier(2)
     real_publish = cli._publish_directory
@@ -388,7 +561,7 @@ def test_backtest_parquet_concurrent_cli_writes_publish_one_result(
         exit_codes = list(pool.map(run, args))
 
     assert sorted(exit_codes) == [0, 1]
-    assert "Output already exists" in capsys.readouterr().err
+    assert "publish output: Output already exists" in capsys.readouterr().err
     winner_returns, winner_positions = expected[exit_codes.index(0)]
     assert {path.name for path in output.iterdir()} == {"returns.parquet", "positions.parquet"}
     assert pq.read_table(output / "returns.parquet").equals(winner_returns)

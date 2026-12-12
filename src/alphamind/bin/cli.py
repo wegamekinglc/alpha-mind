@@ -72,7 +72,9 @@ def backtest_parquet(args):
         stage_name = "read schedule"
         schedule = pq.read_table(args.schedule)
         stage_name = "run rank backtest"
-        returns, positions = run_rank_backtest(panel, schedule, top_n=args.top_n)
+        returns, positions = run_rank_backtest(
+            panel, schedule, top_n=args.top_n, transaction_cost_bps=args.transaction_cost_bps
+        )
         stage_name = "create staging directory"
         destination.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(
@@ -117,6 +119,12 @@ class CLIFactory(object):
             type=int,
             required=True,
         ),
+        "transaction_cost_bps": Arg(
+            ("--transaction-cost-bps",),
+            help="charge basis points per unit of target turnover and report net returns",
+            type=float,
+            metavar="FLOAT",
+        ),
         "output": Arg(
             ("--output",), help="new directory for returns and positions", type=Path, required=True
         ),
@@ -127,7 +135,7 @@ class CLIFactory(object):
         "backtest-parquet": {
             "func": backtest_parquet,
             "help": "Run an equal-weight rank backtest",
-            "args": ("panel", "schedule", "top_n", "output"),
+            "args": ("panel", "schedule", "top_n", "transaction_cost_bps", "output"),
         },
     }
 
