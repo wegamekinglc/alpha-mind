@@ -62,6 +62,77 @@ IPC and Feather do not support these `columns` / `filters` arguments. CSV suppor
 
 Consequently, temporal column types may differ before and after a write/read round trip. Security identifiers should be explicit strings to avoid losing leading zeros; float64 is recommended for risk variances, returns, and weights.
 
+## Point-in-time feature alignment
+
+Call `alphamind.data.join_point_in_time` before evaluating
+[factor expressions](factor-expressions.md) or [preprocessing a cross-section](data-preprocessing.md).
+Keep each historical release and the time it first became available to the
+strategy. A snapshot containing only the latest revision cannot reconstruct
+what the strategy knew at an earlier decision.
+
+### Inputs and keys
+
+| Input | Unique key | Other required columns |
+| --- | --- | --- |
+| `decisions` | `(trade_date, code)` | `decision_at`, the cutoff for that security and trading day |
+| `versions` | `(code, observation_date, available_at)` | All requested features, with one complete version per row |
+
+Both inputs accept a PyArrow table, record batch, batch reader, or an object
+whose `to_pyarrow()` returns one of these. The join consumes each reader once.
+Neither input needs sorting. Keys and event times must be non-null.
+
+- Use nonempty Arrow `string` or `large_string` values for `code`. Matching is
+  exact, including case, spaces and leading zeros.
+- Supply `trade_date` and `observation_date` as `date32` or timestamps at exactly
+  midnight UTC. Naive date labels count as UTC.
+- Supply `decision_at` and `available_at` as timezone-aware timestamps that fit
+  in UTC nanoseconds.
+- Pass `feature_columns` by keyword as a nonempty sequence of distinct, nonempty
+  column names, such as `["raw_value", "sector"]`. A bare string or a version
+  key column is invalid.
+
+The join checks all rows, including unmatched ones. Two decisions for the
+same code and date conflict even if their cutoffs differ. Invalid options,
+missing or ambiguous required columns, null or duplicate keys, invalid dates
+or event times and output name collisions raise `ValueError`. Unsupported
+input objects raise `TypeError`.
+
+### Which version wins
+
+For the same code, keep versions with `observation_date <= trade_date` and
+`available_at <= decision_at`. The join compares instants in UTC nanoseconds.
+A release at the cutoff qualifies. A release one nanosecond later does not.
+Choose the latest eligible observation date, then the latest available revision
+of **that observation**. A late correction to an older observation cannot
+displace a newer visible one.
+
+The optional keyword `max_age_days` limits `trade_date - observation_date` in
+**calendar days**, including the boundary. The default `None` imposes no age
+limit. Use a nonnegative integer, excluding booleans. Zero requires a same-day
+observation. For example, a December 7 observation first released on December 9
+qualifies at release with `max_age_days=2` and expires on December 10.
+
+### Result and missing values
+
+The returned `pyarrow.Table` preserves every decision row in input order,
+including the original columns, types and metadata. It appends nullable
+features in request order with their source types, then `observation_date`
+(`date32`) and `available_at` (`timestamp[ns, tz=UTC]`). Check these two fields
+before handling missing values.
+
+- **No match** leaves every appended field null.
+- **A matched version** supplies both fields even if a feature is null or NaN.
+  All features come from that row. The join never fills gaps from older versions.
+
+Typed empty inputs are valid. Empty decisions produce the full output schema
+with zero rows. Empty versions leave every decision unmatched.
+
+Keep the joined table for auditing and pass only the keys and columns needed
+by `Transformer`. The project's pinned calc-flow version rejects
+`timestamp[ns, tz=UTC]` in the input schema, even for an unused column.
+See the [Parquet demo's release history example](../examples/parquet_demo/README.md#align-releases-before-ranking)
+for a runnable join followed by a cross-sectional rank.
+
 ## Common Arrow helpers
 
 ```python
