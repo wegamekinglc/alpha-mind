@@ -140,6 +140,57 @@ def test_data_package_preserves_datetime_bucket_keys():
             assert set(result[section][name]) == expected
 
 
+class ShuffledFactorEngine(ArrowEngine):
+    def fetch_factor_range(self, universe, factors, dates=None):
+        return super().fetch_factor_range(universe, factors, dates).take([2, 0, 3, 1])
+
+    def fetch_risk_model_range(self, universe, dates=None, risk_model="short"):
+        metadata, risks = super().fetch_risk_model_range(universe, dates, risk_model)
+        # Only the first security is exposed on Jan 5, only the second on Jan 6.
+        beta = pa.array([1.0, 0.0, 0.0, 1.0])
+        return metadata, risks.set_column(risks.schema.get_field_index("BETA"), "BETA", beta)
+
+
+def test_train_phase_aligns_shuffled_exposures():
+    train = fetch_train_phase(
+        ShuffledFactorEngine(),
+        ["x"],
+        "2026-01-06",
+        "1b",
+        Universe("hs300"),
+        neutralized_risk=["BETA"],
+    )["train"]
+
+    assert train["code"].tolist() == ["000001", "000002"]
+    assert train["x"]["x"].to_pylist() == [0.0, 3.0]
+    np.testing.assert_allclose(train["y"], [[0.0], [0.02]])
+
+
+def test_data_package_aligns_shuffled_exposures():
+    engine = ShuffledFactorEngine()
+    day = engine.dates[1]
+    package = fetch_data_package(
+        engine,
+        ["x"],
+        "2026-01-06",
+        "2026-01-06",
+        "1b",
+        Universe("hs300"),
+        300,
+        neutralized_risk=["BETA"],
+    )
+
+    assert package["train"]["risk"][day].tolist() == [[1.0], [0.0]]
+    predict = package["predict"]
+    assert predict["code"][day].tolist() == ["000001", "000002"]
+    assert predict["risk"][day].tolist() == [[0.0], [1.0]]
+    assert predict["x"][day]["x"].to_pylist() == [2.0, 0.0]
+    np.testing.assert_allclose(predict["y"][day], [[0.03], [0.0]])
+    settlement = package["settlement"]
+    assert settlement["code"].to_pylist() == ["000001", "000002"]
+    assert settlement["BETA"].to_pylist() == [0.0, 1.0]
+
+
 def test_train_phase_preserves_processing_risk_and_code_alignment(monkeypatch):
     class RiskEngine(ArrowEngine):
         def fetch_risk_model_range(self, universe, dates=None, risk_model="short"):

@@ -92,15 +92,14 @@ def _merge_df(engine, names, factor_df, target_df, universe, dates, risk_model, 
     if neutralized_risk:
         train_x = factor_df.join(risk_df, keys=["trade_date", "code"], join_type="inner")
         train_y = target_df
-        risk_exp = to_numpy(train_x, neutralized_risk, dtype=float)
     else:
         train_x = factor_df
         train_y = target_df
-        risk_exp = None
     order = [("trade_date", "ascending"), ("code", "ascending")]
     train_x = train_x.sort_by(order)
     train_y = train_y.sort_by(order)
     target_df = target_df.sort_by(order)
+    risk_exp = to_numpy(train_x, neutralized_risk, dtype=float) if neutralized_risk else None
     x_values = to_numpy(train_x, names, dtype=float)
     y_values = to_numpy(train_y, ["dx"], dtype=float)
     codes = column_values(train_x, "code")
