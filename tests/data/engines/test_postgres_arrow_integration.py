@@ -2,9 +2,11 @@ import datetime as dt
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 import sqlalchemy as sa
 
+from alphamind.data.arrow import with_column
 from alphamind.data.dbmodel.models.postgres import (
     IndexComponent,
     IndexMarket,
@@ -20,7 +22,8 @@ from alphamind.data.engines.sqlengine.postgres import SqlEngine
 from alphamind.data.engines.sqlengine.repository import ArrowSQLRepository
 from alphamind.data.engines.universe import Universe as UniverseQuery
 from alphamind.data.standardize import standardize
-from alphamind.formula import SHIFT, CSRank
+from alphamind.data.transformer import Transformer
+from alphamind.formula import MA, SHIFT, CSRank
 
 DATES = [dt.datetime(2026, 1, day) for day in (5, 6, 7, 8)]
 CODES = [1, 2]
@@ -37,6 +40,7 @@ def factor_table():
         sa.Column("trade_date", sa.DateTime, primary_key=True),
         sa.Column("code", sa.BigInteger, primary_key=True),
         sa.Column("EMA5D", sa.Float(53)),
+        sa.Column("sector", sa.String),
     )
 
 
@@ -73,7 +77,13 @@ def postgres_schema_database(tmp_path):
     )
     repository.write(Universe, with_dates({"hs300": [1] * 8}))
     repository.write(
-        factor_table(), with_dates({"EMA5D": [1.0, 3.0, 2.0, 4.0, 3.0, 5.0, 4.0, 6.0]})
+        factor_table(),
+        with_dates(
+            {
+                "EMA5D": [1.0, 3.0, 2.0, 4.0, 3.0, 5.0, 4.0, 6.0],
+                "sector": ["Y", "X", "Y", "X", "Y", None, "Y", "X"],
+            }
+        ),
     )
     repository.write(
         IndexMarket,
@@ -114,6 +124,76 @@ def postgres_schema_database(tmp_path):
         IndexComponent, with_dates({"indexCode": [300] * 8, "weight": [60.0, 40.0] * 4})
     )
     return url
+
+
+class NegatingTransformer(Transformer):
+    def transform(self, group_name, data):
+        result = super().transform(group_name, data)
+        return with_column(result, "raw", pc.negate(result["raw"]))
+
+
+@pytest.mark.parametrize("negate", [False, True], ids=["default", "transform-override"])
+@pytest.mark.parametrize(
+    "day, raw, lag, mean, change, names",
+    [
+        (
+            1,
+            [1.0, 3.0, 2.0, 4.0],
+            [None, None, 1.0, 3.0],
+            [None, None, 1.5, 3.5],
+            [0.01, 0.02, 0.03, 0.04],
+            ["A", "B", "A", "B"],
+        ),
+        (
+            3,
+            [3.0, 4.0, 6.0],
+            [None, 3.0, None],
+            [None, 3.5, None],
+            [0.05, 0.07, 0.08],
+            ["A", "A", "B"],
+        ),
+    ],
+    ids=["reversed-sectors", "null-sector"],
+)
+def test_fetch_factor_aligns_sector_windows_with_market_rows(
+    postgres_schema_database, day, raw, lag, mean, change, names, negate
+):
+    factors = {
+        "raw": "EMA5D",
+        "lag": SHIFT("EMA5D", 1),
+        "mean": MA(2, "EMA5D"),
+        "rank": CSRank("EMA5D", groups="sector"),
+    }
+    if negate:
+        factors = NegatingTransformer(factors)
+        raw = [-value for value in raw]
+    dates = DATES[day - 1 : day + 1]
+    with SqlEngine(postgres_schema_database, factor_tables=["factor_momentum"]) as engine:
+        result = engine.fetch_factor(DATES[day], factors, CODES, warm_start=1)
+        panel = engine.fetch_factor_range(UniverseQuery("hs300"), factors, dates=dates)
+
+    first, second = [date.replace(tzinfo=dt.timezone.utc) for date in dates]
+    assert panel.to_pydict() == {
+        "trade_date": [first] * (len(names) - 2) + [second] * 2,
+        "code": [1 if name == "A" else 2 for name in names],
+        "lag": lag,
+        "mean": mean,
+        "rank": [1.0] * len(names),
+        "raw": raw,
+        "chgPct": change,
+        "secShortName": names,
+    }
+    assert result.equals(panel.slice(len(names) - 2))
+
+
+def test_fetch_factor_preserves_types_when_all_sector_keys_are_null(postgres_schema_database):
+    factors = {"industry": "sector", "rank": CSRank("EMA5D", groups="sector")}
+    with SqlEngine(postgres_schema_database, factor_tables=["factor_momentum"]) as engine:
+        result = engine.fetch_factor(DATES[2], factors, [2])
+
+    assert result.num_rows == 0
+    assert result["industry"].type == pa.string()
+    assert result["rank"].type == pa.float64()
 
 
 def test_postgres_factor_return_and_index_pipeline(postgres_schema_database):

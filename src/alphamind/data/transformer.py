@@ -90,6 +90,14 @@ class Transformer:
             self.expressions = []
             self.dependency = []
 
+    def _group_fields(self):
+        return {
+            name
+            for expression in self.expressions
+            if isinstance(expression, Expression)
+            for name in expression.group_fields
+        }
+
     def transform(self, group_name, data) -> pa.Table:
         table = as_arrow(data)
         if not self.names or table.num_rows == 0:
@@ -98,18 +106,13 @@ class Transformer:
             isinstance(expression, Expression) and expression.requires_order
             for expression in self.expressions
         )
+        row_id = None
         if requires_order:
             if "trade_date" not in table.column_names:
                 raise ValueError("Ordered factor expressions require a trade_date column")
             if group_name not in table.column_names:
                 raise ValueError(f"Ordered factor expressions require a {group_name} column")
-            grouping_names = set().union(
-                *[
-                    expression.group_fields
-                    for expression in self.expressions
-                    if isinstance(expression, Expression)
-                ]
-            )
+            grouping_names = self._group_fields()
             required = {group_name, "trade_date"}.union(grouping_names)
             table = drop_nulls(table, sorted(required), drop_nan=False)
             schema = pa.schema(
@@ -124,13 +127,18 @@ class Transformer:
                 ]
             )
             table = pa.Table.from_arrays(table.columns, schema=schema)
-            order = [("trade_date", "ascending")]
-            if group_name in table.column_names:
-                order.append((group_name, "ascending"))
-            table = table.sort_by(order)
+            table = table.sort_by([("trade_date", "ascending"), (group_name, "ascending")])
+            inputs = table
+            if grouping_names:
+                # Calc Flow can emit cross-sections in partition order instead of entity order.
+                row_id = "__alpha_row_id"
+                reserved = set(table.column_names).union(self.dependency)
+                while row_id in reserved:
+                    row_id = "_" + row_id
+                inputs = table.append_column(row_id, pa.array(range(table.num_rows), pa.int64()))
             source = cf.table_input(
                 "input",
-                schema=table.schema,
+                schema=inputs.schema,
                 entity_by=(group_name,),
                 event_time="trade_date",
                 sequence_by=("trade_date",),
@@ -156,6 +164,7 @@ class Transformer:
         result_columns = {}
         if remaining:
             temporary = [name for name, _ in remaining]
+            projection = temporary if row_id is None else [*temporary, row_id]
 
             def build(input_table):
                 features = {}
@@ -165,12 +174,14 @@ class Transformer:
                         if isinstance(expression, Expression)
                         else input_table[expression]
                     )
-                return input_table.with_columns(features).select(*temporary)
+                return input_table.with_columns(features).select(*projection)
 
             if source is None:
                 result = cf.compute(table, build)
             else:
-                result = build(source).collect(table)
+                result = build(source).collect(inputs)
+                if row_id is not None:
+                    result = result.sort_by([(row_id, "ascending")])
             result_columns.update({name: result[name] for name in temporary})
 
         if simple_shifts:

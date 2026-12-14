@@ -87,7 +87,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "calc-flow-python", specifier = ">=2026.11.29" },
+    { name = "calc-flow-python", specifier = ">=2026.12.13" },
     { name = "clickhouse-connect", marker = "extra == 'clickhouse'", specifier = ">=0.15.1,<1" },
     { name = "connectorx", specifier = ">=0.3.3" },
     { name = "cvxpy", specifier = ">=1.4" },
@@ -98,7 +98,7 @@ requires-dist = [
     { name = "numpy", specifier = ">=1.22" },
     { name = "packaging", specifier = ">=21" },
     { name = "psycopg2-binary", specifier = ">=2.9" },
-    { name = "pyarrow", specifier = ">=14" },
+    { name = "pyarrow", specifier = ">=15" },
     { name = "pymysql", specifier = ">=1.0" },
     { name = "scikit-learn", specifier = ">=1.2" },
     { name = "scipy", specifier = ">=1.8" },
@@ -466,25 +466,26 @@ css = [
 
 [[package]]
 name = "calc-flow-python"
-version = "2026.11.29"
+version = "2026.12.13"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pyarrow", version = "21.0.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.10'" },
     { name = "pyarrow", version = "24.0.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.10'" },
+    { name = "pyarrow-hotfix", marker = "python_full_version < '3.12'" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/67/4f/52fe0c1f24a155ee9451fc2f68431c982b73a7167b466699be8531e8918f/calc_flow_python-2026.11.29.tar.gz", hash = "sha256:aacf2bc63552748812487a0cfa10e83de2e1e4be5c5daef7c5aee96f91ca7993", size = 5056251, upload-time = "2026-11-28T10:15:33.866Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e3/e4/274751573ecc2ff97332f205a23f412f54442ae1428c89ce8d9bbf878bfa/calc_flow_python-2026.12.13.tar.gz", hash = "sha256:906378c61cbe8408305a4217ee60e354474207fbbe27ee5c4249562a0689c586", size = 4423163, upload-time = "2026-12-13T18:51:55.788Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/9a/b6/2871bd45f260a76f0be673f08bff6942f4e9d7f9cd81ad49c056f2cfaedd/calc_flow_python-2026.11.29-cp313-abi3-macosx_10_12_x86_64.whl", hash = "sha256:5b614af1ae2683a6dfa1c1284851677e6cfd20f669dcdba2b0bec1fab52e16d1", size = 39710343, upload-time = "2026-11-28T10:14:48.455Z" },
-    { url = "https://files.pythonhosted.org/packages/ad/24/70effe6ecdd790650027792991db6d76542dacbbeebfe18a1bc65db4c932/calc_flow_python-2026.11.29-cp313-abi3-macosx_11_0_arm64.whl", hash = "sha256:a0ff2714052b67bc42a04376054f1ae0d617a52fa8710db47d8c3851701d83e5", size = 36574342, upload-time = "2026-11-28T10:14:52.747Z" },
-    { url = "https://files.pythonhosted.org/packages/45/21/6803e0279cd312539ad52d350da65eadce33e8c7e292cd986e3d40292cdd/calc_flow_python-2026.11.29-cp313-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:2a8aa5dc5bc8794f5d9821683ddeb305fe8e20c2c0af2d354432c3d03994ef3e", size = 38069422, upload-time = "2026-11-28T10:14:56.418Z" },
-    { url = "https://files.pythonhosted.org/packages/d6/db/229fdb2d4b4657dc4869d1bf13d9621fcd36686eeee540e41150d8a6e7d0/calc_flow_python-2026.11.29-cp313-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:5bcbde9160ceaea69d42b55e942eb16ca3014d2ca1803a6e9070e5f89d59cc66", size = 40817746, upload-time = "2026-11-28T10:15:00.175Z" },
-    { url = "https://files.pythonhosted.org/packages/3b/82/5846d1d3b97b0dc230e8a60916a377f729a1aab7df8cd0368a7ea0548081/calc_flow_python-2026.11.29-cp313-abi3-win_amd64.whl", hash = "sha256:c63622dd0a818cd371be41d8b58bc23173d8e9a7ab850b5b019531f6b82d89dd", size = 44657589, upload-time = "2026-11-28T10:15:04.979Z" },
-    { url = "https://files.pythonhosted.org/packages/07/0b/ca4691f097fd5a2c2b62b161f23a8b88b9c907575f516a27a6383e02a3a2/calc_flow_python-2026.11.29-cp39-abi3-macosx_10_12_x86_64.whl", hash = "sha256:cfeea15bccc5fd44ea9e3dbd0d5f5ef65a11152d6cfa041906935418f8bb052d", size = 39726023, upload-time = "2026-11-28T10:15:14.921Z" },
-    { url = "https://files.pythonhosted.org/packages/a9/82/a0ee086d5b0b7414ab4157dcc39181705df7e3b5865026195f167c863d5c/calc_flow_python-2026.11.29-cp39-abi3-macosx_11_0_arm64.whl", hash = "sha256:f163cf72ef17fceda3e3c622fd3f485e6bd59ca0eeb76dfbcfe4888f9eda2aec", size = 36586903, upload-time = "2026-11-28T10:15:19.092Z" },
-    { url = "https://files.pythonhosted.org/packages/e2/bc/d5b148151424dba9e2ea150710998b794167981eafcc1ddc97fbdce4f6e5/calc_flow_python-2026.11.29-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:d5de228e4bd5087d60eb63dab07896b37a4db71f6d5b249f6ea8c91fc706efc3", size = 38070576, upload-time = "2026-11-28T10:15:22.858Z" },
-    { url = "https://files.pythonhosted.org/packages/15/95/191f361f0473aafdf927ba0c91501eca4eab1da3dbebe626570a0698da96/calc_flow_python-2026.11.29-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:f632a81cd887840a3ba584a153b7475bb6ae64efd8780af5f535f0d8a3aa9f9f", size = 40819661, upload-time = "2026-11-28T10:15:26.58Z" },
-    { url = "https://files.pythonhosted.org/packages/9c/1f/d6c726fa7771d43f9d52f41a14513d4d011f7553416613d678f1d50a7e19/calc_flow_python-2026.11.29-cp39-abi3-win_amd64.whl", hash = "sha256:d4a238c7b2d631a26940c35ec5cfc8ab3cac4028a595b1d69e3e832477a505c9", size = 44678050, upload-time = "2026-11-28T10:15:30.83Z" },
+    { url = "https://files.pythonhosted.org/packages/32/c8/522f4b08a6fbd49f6a281e172acf3fd4aa4a5011914e15128ec2fc354125/calc_flow_python-2026.12.13-cp313-abi3-macosx_10_12_x86_64.whl", hash = "sha256:2d2719a0c4a76170c587fb360e20cabb94371e7be9128fd0c6aab6a9b8cb2bc3", size = 43231720, upload-time = "2026-12-13T18:51:23.103Z" },
+    { url = "https://files.pythonhosted.org/packages/cb/3b/e45bda314d79a8099c56a0a2b6d90a44f7f1c96e1e18262718c5fbeb0d00/calc_flow_python-2026.12.13-cp313-abi3-macosx_11_0_arm64.whl", hash = "sha256:1d96456e291e719e2757cbbeb304cdf45fc73cd9fa14aa525b960749c844c602", size = 39815247, upload-time = "2026-12-13T18:51:26.225Z" },
+    { url = "https://files.pythonhosted.org/packages/ad/ba/e2f5305d12558517062b4c2eec3028abe4ce76ecf336785e4dd4d8d65a00/calc_flow_python-2026.12.13-cp313-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:553c55994d1a1d1ebc0274b1768448bcd56f29767da19e3b02ba945e17b8bf38", size = 41470901, upload-time = "2026-12-13T18:51:29.343Z" },
+    { url = "https://files.pythonhosted.org/packages/73/2b/c2c534b08a5b14ad775e1ef733fa6a37a5f82f79608a1fd65826b4170417/calc_flow_python-2026.12.13-cp313-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:11826ae8ee8f47950a9020ee965423f3607a179f15e5394b9a7e47a04d7fe420", size = 44510079, upload-time = "2026-12-13T18:51:32.629Z" },
+    { url = "https://files.pythonhosted.org/packages/63/45/66c871410be3a2b3e9614e87edff66f7461dc5ecc33008252bf7bbe37a13/calc_flow_python-2026.12.13-cp313-abi3-win_amd64.whl", hash = "sha256:828d91b2e049515257ad1eb465865f09ed6bdb18983fec8990a72426a2c9afc1", size = 48695254, upload-time = "2026-12-13T18:51:35.935Z" },
+    { url = "https://files.pythonhosted.org/packages/dc/69/f5e5253dc76e7114b3bf029e488fb96e1e5fe6d9c3685b9b6f1aafa9a846/calc_flow_python-2026.12.13-cp39-abi3-macosx_10_12_x86_64.whl", hash = "sha256:c83f51181e1965e6033432878488a388a2ea37267f41124b776c71f0ed8101ec", size = 43213725, upload-time = "2026-12-13T18:51:39.507Z" },
+    { url = "https://files.pythonhosted.org/packages/59/60/4a114676e78d73796393b0f631ba7906256fa50b97178fa6266f12d8d1c1/calc_flow_python-2026.12.13-cp39-abi3-macosx_11_0_arm64.whl", hash = "sha256:4bd10e161f3280717c3eaffc63eb700c13bd7b2dfb56d02f62366ff49f9346b4", size = 39845468, upload-time = "2026-12-13T18:51:42.853Z" },
+    { url = "https://files.pythonhosted.org/packages/ac/e8/3f6b1c1e73202858b46c6eb367056000e9c509e303fed8f9c1aa1a87bc4c/calc_flow_python-2026.12.13-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:d3e63c8a5366d6e59228d80c2aafe5402c803b8df0db8fecd21c7e669f9028fb", size = 41474795, upload-time = "2026-12-13T18:51:46.417Z" },
+    { url = "https://files.pythonhosted.org/packages/ee/c1/61fcd7e7d7ce0e2f29a32dc4f63181dad4b4f2e1354f8ffec5fc30ba7d79/calc_flow_python-2026.12.13-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:ce9745e5c34a6a9c0d83f677e0a42e79a0a3f2bfd932b0768cf74e27e7b99010", size = 44522074, upload-time = "2026-12-13T18:51:49.942Z" },
+    { url = "https://files.pythonhosted.org/packages/c2/42/2c03710bca072480004def96eb49598bb7bb39e9b1f65b443b119932bb48/calc_flow_python-2026.12.13-cp39-abi3-win_amd64.whl", hash = "sha256:26814d62e4ffc2f9129a2ba461d1a2c90d89deca1c418bcf7a27942381fb7779", size = 48722366, upload-time = "2026-12-13T18:51:53.358Z" },
 ]
 
 [[package]]
@@ -6307,6 +6308,15 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/b0/49/942c3b79878ba928324d1e17c274ed84581db8c0a749b24bcf4cbdf15bd3/pyarrow-24.0.0-cp314-cp314t-musllinux_1_2_aarch64.whl", hash = "sha256:d8ddd2768da81d3ee08cfea9b597f4abb4e8e1dc8ae7e204b608d23a0d3ab699", size = 49471890, upload-time = "2026-04-21T10:51:02.439Z" },
     { url = "https://files.pythonhosted.org/packages/76/97/ff71431000a75d84135a1ace5ca4ba11726a231a8007bbb320a4c54075d5/pyarrow-24.0.0-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:61a3d7eaa97a14768b542f3d284dc6400dd2470d9f080708b13cd46b6ae18136", size = 51932250, upload-time = "2026-04-21T10:51:10.576Z" },
     { url = "https://files.pythonhosted.org/packages/51/be/6f79d55816d5c22557cf27533543d5d70dfe692adfbee4b99f2760674f38/pyarrow-24.0.0-cp314-cp314t-win_amd64.whl", hash = "sha256:c91d00057f23b8d353039520dc3a6c09d8608164c692e9f59a175a42b2ae0c19", size = 28131282, upload-time = "2026-04-21T10:51:16.815Z" },
+]
+
+[[package]]
+name = "pyarrow-hotfix"
+version = "0.7"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/d2/ed/c3e8677f7abf3981838c2af7b5ac03e3589b3ef94fcb31d575426abae904/pyarrow_hotfix-0.7.tar.gz", hash = "sha256:59399cd58bdd978b2e42816a4183a55c6472d4e33d183351b6069f11ed42661d", size = 9910, upload-time = "2025-04-25T10:17:06.247Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/2e/c3/94ade4906a2f88bc935772f59c934013b4205e773bcb4239db114a6da136/pyarrow_hotfix-0.7-py3-none-any.whl", hash = "sha256:3236f3b5f1260f0e2ac070a55c1a7b339c4bb7267839bd2015e283234e758100", size = 7923, upload-time = "2025-04-25T10:17:05.224Z" },
 ]
 
 [[package]]

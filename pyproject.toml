@@ -23,7 +23,7 @@ classifiers = [
 ]
 
 dependencies = [
-    "calc-flow-python>=2026.11.29",
+    "calc-flow-python>=2026.12.13",
     "connectorx>=0.3.3",
     "cvxpy>=1.4",
     "dal-python>=2026.11.15",
@@ -31,7 +31,7 @@ dependencies = [
     "numpy>=1.22",
     "packaging>=21",
     "psycopg2-binary>=2.9",
-    "pyarrow>=14",
+    "pyarrow>=15",
     "pymysql>=1.0",
     "scikit-learn>=1.2",
     "scipy>=1.8",

@@ -127,6 +127,7 @@ def test_grouped_cross_section_expressions_and_selection():
     assert result["rank"].to_pylist() == [1.0, 2.0] * 4
     assert result["quantile"].to_pylist() == [0.0, 1.0] * 4
     np.testing.assert_allclose(result["residual"].to_pylist(), [0.0] * 8, atol=1e-12)
+    assert selection.schema == pa.schema([("bottom", pa.bool_()), ("top", pa.bool_())])
     assert selection["top"].to_pylist() == [0.0, 1.0] * 4
     assert selection["bottom"].to_pylist() == [1.0, 0.0] * 4
 
