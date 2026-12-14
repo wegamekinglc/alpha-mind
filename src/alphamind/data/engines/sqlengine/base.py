@@ -443,6 +443,9 @@ class SqlEngineBase:
         )
         table = drop_nulls(table, ["trade_date", "code"], drop_nan=False)
         transformed = transformer.transform("code", table)
+        if transformed.num_rows != table.num_rows:
+            # Ordered expressions also discard rows with null cross-section keys.
+            table = drop_nulls(table, sorted(transformer._group_fields()), drop_nan=False)
         for name in ("trade_date", "code", "chgPct", "secShortName"):
             transformed = with_column(transformed, name, table[name])
         return transformed.select(

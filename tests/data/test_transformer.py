@@ -1,7 +1,9 @@
 import datetime as dt
 
+import calc_flow as cf
 import numpy as np
 import pyarrow as pa
+import pytest
 
 from alphamind.data.transformer import Transformer
 from alphamind.formula import LAST, MA, SHIFT, CSQuantiles, CSRank
@@ -21,6 +23,111 @@ def sample_table():
             "x": [1.0, 3.0, 2.0, 4.0],
         }
     )
+
+
+def test_row_expressions_preserve_input_order_and_column_types():
+    table = pa.table({"code": ["B", None, "A"], "x": pa.array([3, 1, None], type=pa.int32())})
+
+    result = Transformer({"x": LAST("x"), "code": "code"}).transform("code", table)
+
+    assert result.equals(table)
+
+
+@pytest.mark.parametrize(
+    "missing, existing_row_id",
+    [
+        (LAST("__alpha_row_id"), False),
+        (CSRank("__alpha_row_id", "sector"), False),
+        ("___alpha_row_id", True),
+    ],
+    ids=["column", "rank", "fallback-name"],
+)
+def test_grouped_row_id_does_not_supply_a_missing_dependency(missing, existing_row_id):
+    table = sample_table().append_column("sector", pa.array(["Y", "X"] * 2))
+    if existing_row_id:
+        table = table.append_column("__alpha_row_id", pa.array([10, 20, 30, 40]))
+    transformer = Transformer({"rank": CSRank("x", "sector"), "missing": missing})
+
+    with pytest.raises(cf.CompileError, match="unknown field"):
+        transformer.transform("code", table)
+
+
+def test_grouped_factors_follow_date_and_entity_order_across_sectors():
+    first, second = dt.date(2026, 1, 5), dt.date(2026, 1, 6)
+    table = pa.table(
+        {
+            "trade_date": [first] * 3 + [second] * 3,
+            "code": ["A", "B", "C"] * 2,
+            "sector": ["Y", "X", "X"] * 2,
+            "x": [1.0, 3.0, 2.0, 2.0, 4.0, 6.0],
+            "__alpha_row_id": [10, 20, 30, 40, 50, 60],
+        }
+    )
+    transformer = Transformer(
+        {
+            "code": "code",
+            "original": "__alpha_row_id",
+            "raw": LAST("x"),
+            "rank": CSRank("x", groups="sector"),
+            "mean": MA(2, "x"),
+            "lag": SHIFT("x", 1),
+        }
+    )
+
+    result = transformer.transform("code", table.take([3, 0, 5, 2, 4, 1]))
+
+    assert result.to_pydict() == {
+        "code": ["A", "B", "C"] * 2,
+        "original": [10, 20, 30, 40, 50, 60],
+        "raw": [1.0, 3.0, 2.0, 2.0, 4.0, 6.0],
+        "rank": [1.0, 2.0, 1.0, 1.0, 1.0, 2.0],
+        "mean": [None, None, None, 1.5, 3.5, 4.0],
+        "lag": [None, None, None, 1.0, 3.0, 2.0],
+    }
+
+
+def test_ordered_expressions_align_shifts_and_windows_after_dropping_null_keys():
+    first, second, third = [dt.date(2026, 1, day) for day in (5, 6, 7)]
+    table = pa.table(
+        {
+            "trade_date": [third, second, first, first, None, third, second, first, second],
+            "code": ["B", "A", "B", "A", "A", "A", "B", None, "C"],
+            "sector": ["X"] * 8 + [None],
+            "x": pa.array([3, None, 4, np.nan, 10, 6, 5, 5, 9], type=pa.float32()),
+        }
+    )
+    transformer = Transformer(
+        {
+            "raw": LAST("x"),
+            "code": "code",
+            "lag": SHIFT("x", 1),
+            "mean": MA(2, "x"),
+            "rank": CSRank("x", groups="sector"),
+            "trade_date": "trade_date",
+        }
+    )
+
+    result = transformer.transform("code", table)
+
+    assert result.schema == pa.schema(
+        [
+            ("code", pa.string()),
+            ("lag", pa.float32()),
+            ("mean", pa.float64()),
+            ("rank", pa.float64()),
+            ("raw", pa.float32()),
+            ("trade_date", pa.timestamp("us", tz="UTC")),
+        ]
+    )
+    assert result["code"].to_pylist() == ["A", "B"] * 3
+    assert (
+        result["trade_date"].cast(pa.date32()).to_pylist()
+        == [first] * 2 + [second] * 2 + [third] * 2
+    )
+    np.testing.assert_equal(result["raw"].to_pylist(), [np.nan, 4.0, None, 5.0, 6.0, 3.0])
+    np.testing.assert_equal(result["lag"].to_pylist(), [None, None, np.nan, 4.0, None, 5.0])
+    np.testing.assert_equal(result["rank"].to_pylist(), [np.nan, 1.0, None, 1.0, 2.0, 1.0])
+    assert result["mean"].to_pylist() == [None, None, None, 4.5, None, 4.0]
 
 
 def test_calc_flow_row_and_cross_section_expressions():
