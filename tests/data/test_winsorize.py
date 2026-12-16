@@ -227,3 +227,64 @@ def test_normal_winsorizer_interp_reuses_fitted_group_lookup(monkeypatch):
 
     monkeypatch.setattr(winsorize_module, "group_mapping", unexpected_mapping)
     np.testing.assert_allclose(model.transform(values, groups), expected)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_sparse_interp_uses_fitted_bounds_and_transform_tail_ranks(dtype):
+    labels = np.arange(1000) * 13 + 3
+    centers = np.arange(1000)[:, None, None]
+    train = (centers + np.array([[-2, -4], [0, 0], [2, 4]])).astype(dtype)
+    model = NormalWinsorizer(num_stds=1, interval=0.75, method="interp")
+    model.fit(train.reshape(-1, 2), np.repeat(labels, 3))
+
+    indices = np.array([999, 0, 0, 999, 0, 999, 999, 0, 999, 0])
+    groups = labels[indices]
+    values = (
+        indices[:, None]
+        + np.array(
+            [
+                [7, -9],
+                [-6, 12],
+                [9, -8],
+                [7, 6],
+                [5, np.nan],
+                [-4, -9],
+                [4, -7],
+                [-8, 7],
+                [np.nan, 0],
+                [0, 12],
+            ]
+        )
+    ).astype(dtype)
+    expected = values.copy()
+    for k in (0, 999):
+        for j, fitted in enumerate(train[k].T):
+            std = fitted.std(ddof=1)
+            for sign in (-1, 1):
+                bound = fitted.mean() + sign * std
+                rows = np.flatnonzero((indices == k) & (sign * (values[:, j] - bound) > 0))
+                order = rows[np.argsort(sign * values[rows, j], kind="stable")]
+                if len(order):
+                    ranks = np.arange(len(order)) / len(order)
+                    expected[order, j] = bound + sign * ranks * model.interval * std
+
+    values.flags.writeable = groups.flags.writeable = False
+    actual = model.transform(values, groups)
+    assert actual.dtype == dtype
+    np.testing.assert_allclose(actual, expected, equal_nan=True)
+
+
+def test_interp_does_not_scan_for_absent_fitted_groups(monkeypatch):
+    groups = np.array([999, 0, 999, 0])
+    values = np.array([[3.0], [-4.0], [5.0], [-2.0]])
+    where = np.where
+
+    def check_scan(mask):
+        assert mask.any(), "full scan for a missing fitted group"
+        return where(mask)
+
+    # Inspect the Python version of the Numba kernel without timing compilation or execution.
+    monkeypatch.setattr(np, "where", check_scan)
+    winsorize_module.interp_values_2d.py_func(
+        values, groups, np.zeros_like(values), np.ones_like(values)
+    )
