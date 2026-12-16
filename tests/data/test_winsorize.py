@@ -229,6 +229,26 @@ def test_normal_winsorizer_interp_reuses_fitted_group_lookup(monkeypatch):
     np.testing.assert_allclose(model.transform(values, groups), expected)
 
 
+@pytest.mark.parametrize("dtype", [np.int8, np.int64])
+@pytest.mark.parametrize(
+    ("groups", "values", "expected"),
+    [
+        ([0, -128, -1], [0, -128, -1], [0, -128, -1]),
+        ([-128, 0, -1], [-128, 0, -1], [-128, 0, -1]),
+        ([0], [0], [0]),
+        ([0, -128, 0, -128, -1], [4, -125, 2, -123, -1], [1.25, -127, 1, -126.75, -1]),
+    ],
+)
+def test_interp_keeps_high_fitted_positions_distinct(dtype, groups, values, expected):
+    labels = np.arange(-128, 128).astype(dtype)
+    train = labels.astype(float)[:, None] + [-1, 0, 1]
+    model = NormalWinsorizer(num_stds=1, method="interp")
+    model.fit(train.reshape(-1, 1), np.repeat(labels, 3))
+
+    actual = model.transform(np.array(values, dtype=float)[:, None], np.array(groups, dtype=dtype))
+    np.testing.assert_array_equal(actual, np.array(expected)[:, None])
+
+
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_sparse_interp_uses_fitted_bounds_and_transform_tail_ranks(dtype):
     labels = np.arange(1000) * 13 + 3

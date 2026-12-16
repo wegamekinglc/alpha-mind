@@ -299,7 +299,7 @@ def array_index(array, items):
     to_look_length = items.shape[0]
     arr_length = array.shape[0]
 
-    res = np.zeros(to_look_length, dtype=array.dtype)
+    res = np.zeros(to_look_length, dtype=np.intp)
 
     for i in range(to_look_length):
         found = False
