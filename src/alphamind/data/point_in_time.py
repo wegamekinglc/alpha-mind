@@ -109,8 +109,16 @@ def _take_column(column: pa.ChunkedArray, indices: pa.Array):
         ):
             raise
     except pa.ArrowNotImplementedError:
-        # Some Arrow types, including string views, have no take kernel.
-        pass
+        if hasattr(pa, "string_view") and column.type == pa.string_view():
+            # Use 64-bit offsets while gathering views across source chunks.
+            try:
+                return column.cast(pa.large_string()).take(indices).cast(column.type)
+            except pa.ArrowNotImplementedError:
+                # Arrow 16 lacks both casts. Build one array from selected scalars.
+                return pa.array(
+                    (column[i] if i is not None else None for i in indices.to_pylist()),
+                    type=column.type,
+                )
 
     # Consecutive source rows have the same offset from their output positions.
     # Slicing those runs retains the original chunks and their dictionaries.
