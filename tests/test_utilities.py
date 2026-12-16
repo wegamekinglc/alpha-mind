@@ -140,6 +140,15 @@ def test_transform_maps_or_scales_group_values(grouped_values):
             invalid(groups, values, "median")
 
 
+def test_array_index_preserves_positions_beyond_int8_range():
+    labels = np.arange(-128, 128).astype(np.int8)
+    items = np.array([0, -128, -1, 127], dtype=np.int8)
+    for lookup in (array_index, array_index.py_func):
+        positions = lookup(labels, items)
+        np.testing.assert_array_equal(positions, [128, 0, 127, 255])
+        assert positions.dtype == np.intp
+
+
 def test_array_index_and_serialization_round_trip():
     labels = np.array([10, 20, 30])
     items = np.array([30, 10, 20])

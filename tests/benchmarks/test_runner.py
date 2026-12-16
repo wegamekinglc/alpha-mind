@@ -106,7 +106,43 @@ def test_grouped_winsorize_benchmarks_construct_and_fit_before_timing(case, orde
     assert model.transform_calls == 1
 
 
-@pytest.mark.parametrize("case", ["winsorize_grouped_interp", "winsorize_grouped_interp_shuffled"])
+def test_sparse_interp_benchmark_times_only_shuffled_subset(monkeypatch):
+    calls = []
+
+    class RecordingWinsorizer:
+        def __init__(self, method):
+            assert method == "interp"
+
+        def fit(self, values, groups):
+            calls.append(("fit", values, groups))
+
+        def transform(self, values, groups):
+            calls.append(("transform", values, groups))
+
+    monkeypatch.setattr(runner, "NormalWinsorizer", RecordingWinsorizer)
+    result = run_case("winsorize_grouped_interp_sparse", size=20000, samples=2, warmup=1)
+    assert [call[0] for call in calls] == ["fit", "transform", "transform", "transform"]
+    _, train, fitted = calls[0]
+    _, values, groups = calls[1]
+    assert train.shape == (200000, 4)
+    assert values.shape == (20000, 4)
+    assert all(x is values and g is groups for _, x, g in calls[2:])
+    labels = np.unique(fitted)
+    assert len(labels) == 1000
+    np.testing.assert_array_equal(np.unique(groups), labels[np.linspace(0, 999, 100, dtype=int)])
+    assert np.any(groups[:-1] > groups[1:])
+    assert result["size"] == 20000
+    assert result["rows_per_second"] == 20000 / result["median_seconds"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "winsorize_grouped_interp",
+        "winsorize_grouped_interp_shuffled",
+        "winsorize_grouped_interp_sparse",
+    ],
+)
 def test_grouped_winsorize_benchmarks_support_a_single_row(case):
     result = run_case(case, size=1, samples=1, warmup=0)
     assert result["size"] == 1

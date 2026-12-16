@@ -29,6 +29,21 @@ def test_stateful_transforms_reject_unseen_group_labels():
             processor.transform(np.array([[4.0]]), np.array([30]))
 
 
+def test_stateful_transforms_use_full_positions_for_narrow_labels():
+    labels = np.arange(-128, 1).astype(np.int8)
+    train = labels.astype(float)[:, None] + [-1, 0, 1]
+    groups = np.array([0, -128], dtype=np.int8)
+    values = groups.astype(float)[:, None]
+    for processor, expected in (
+        (Standardizer(), np.zeros_like(values)),
+        (NormalWinsorizer(num_stds=1), values),
+    ):
+        processor.fit(train.reshape(-1, 1), np.repeat(labels, 3))
+        np.testing.assert_array_equal(processor.transform(values, groups), expected)
+        with pytest.raises(ValueError, match="group label not found"):
+            processor.transform(values[:1], np.array([1], dtype=np.int8))
+
+
 def test_winsorize_python_and_jit_kernels_match():
     values = np.array([[-5.0, -1.0], [-1.0, 0.0], [0.0, 1.0], [1.0, 5.0], [5.0, 2.0]])
     mean_2d = np.zeros_like(values)

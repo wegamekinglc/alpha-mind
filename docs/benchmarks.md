@@ -28,13 +28,15 @@ uv run alphamind-benchmarks \
   --output benchmark-results
 ```
 
-Available `--case` values are `winsorize`, `winsorize_grouped_interp`, `winsorize_grouped_interp_shuffled`, `standardize`, `neutralize`, `rank_build`, `percent_build`, `calc_flow`, `calc_flow_shift`, `turnover`, `parquet`, `backtest_daily`, and `backtest_intraday`.
+Available `--case` values are `winsorize`, `winsorize_grouped_interp`, `winsorize_grouped_interp_shuffled`, `winsorize_grouped_interp_sparse`, `standardize`, `neutralize`, `rank_build`, `percent_build`, `calc_flow`, `calc_flow_shift`, `turnover`, `parquet`, `backtest_daily`, and `backtest_intraday`.
 
 ## Grouped interpolation workloads
 
-`winsorize_grouped_interp` and `winsorize_grouped_interp_shuffled` measure `NormalWinsorizer.transform(method="interp")` on four columns with up to 100 integer groups. Both cases use the same fixed random values and multiplicative outliers. The ordered case places each group in a contiguous row block; the shuffled case applies one fixed permutation to both values and groups.
+`winsorize_grouped_interp` and `winsorize_grouped_interp_shuffled` measure `NormalWinsorizer(method="interp").transform` on four columns with up to 100 integer groups. Both cases use the same fixed random values and multiplicative outliers. The ordered case places each group in a contiguous row block. The shuffled case applies one fixed permutation to both values and groups.
 
-Input construction, outlier injection, permutation, and `fit` happen before the returned operation is timed. Warm-up and measured calls run only `transform`. `--size` counts matrix rows, and the default suite and scheduled job include both cases.
+`winsorize_grouped_interp_sparse` fits 1,000 groups with distinct means and scales using seed 642. It shuffles rows from up to 100 groups spaced across the fitted index range. With `--size 20000`, it fits 200,000 rows and transforms 100 groups of 200 rows each. This case reveals work spent scanning for groups absent at transform time.
+
+All three cases construct inputs, inject outliers, apply any permutation, and call `fit` before timing. Warm-up and measured calls run only `transform`. Both `--size` and throughput count transformed rows. The default suite and scheduled job include all three cases.
 
 ## Backtest workloads
 

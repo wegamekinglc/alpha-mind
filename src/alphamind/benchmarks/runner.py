@@ -47,6 +47,25 @@ def _grouped_winsorize_operation(size, *, shuffled):
     return lambda: fitted.transform(values, groups=groups)
 
 
+def _sparse_winsorize_operation(size):
+    rng = np.random.default_rng(642)
+    labels = np.arange(1000) * 13 + 3
+    active = np.linspace(0, len(labels) - 1, min(size, 100), dtype=int)
+    rows_per_group = max(2, (size + len(active) - 1) // len(active))
+    train = rng.normal(size=(len(labels), rows_per_group, 4))
+    train[:, ::30] *= 10
+    train *= rng.uniform(0.5, 2, (len(labels), 1, 4))
+    train += rng.uniform(-3, 3, (len(labels), 1, 4))
+    fitted = NormalWinsorizer(method="interp")
+    fitted.fit(train.reshape(-1, 4), groups=np.repeat(labels, rows_per_group))
+
+    rows, positions = np.divmod(rng.permutation(size), len(active))
+    selected = active[positions]
+    values = train[selected, rows]
+    groups = labels[selected]
+    return lambda: fitted.transform(values, groups=groups)
+
+
 def _neutralize_operation(size):
     rng = np.random.default_rng(42)
     values = rng.normal(size=(size, 2))
@@ -191,6 +210,7 @@ WORKLOADS: dict[str, Callable[[int], Callable[[], object]]] = {
     "winsorize_grouped_interp_shuffled": lambda size: _grouped_winsorize_operation(
         size, shuffled=True
     ),
+    "winsorize_grouped_interp_sparse": _sparse_winsorize_operation,
     "standardize": lambda size: _matrix_operation(size, standardize),
     "neutralize": _neutralize_operation,
     "rank_build": _rank_operation,

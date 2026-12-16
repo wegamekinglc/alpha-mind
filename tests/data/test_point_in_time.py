@@ -292,6 +292,49 @@ def test_view_features_keep_type_nulls_and_provenance(count):
     assert empty.num_rows == 0 and empty.schema == result.schema
 
 
+@pytest.mark.skipif(not hasattr(pa, "string_view"), reason="Requires Arrow string views")
+@pytest.mark.parametrize("cutoff", [T - 1, T + 62])
+def test_shuffled_view_features_keep_schema_and_bounded_chunks(cutoff):
+    codes = [f"C{i}" for i in range(64)]
+    names = [None, "短", "", "Technology services"] * 16
+    sector = pa.field("sector", pa.string_view(), metadata={"source": "catalog"})
+    versions = pa.table(
+        {
+            "code": codes,
+            "observation_date": [_day(7)] * len(codes),
+            "available_at": pa.array([T + i for i in range(64)], type=UTC_NS),
+        }
+    ).append_column(sector, pa.array(names, type=sector.type))
+    order = np.random.default_rng(42).permutation(len(codes))
+    decisions = pa.table(
+        {
+            "trade_date": [_day(8)] * len(codes),
+            "code": [codes[i] for i in order],
+            "decision_at": pa.array([cutoff] * len(codes), type=UTC_NS),
+        },
+        metadata={"market": "test"},
+    )
+    result = data.join_point_in_time(
+        decisions, versions.to_reader(max_chunksize=8), feature_columns=["sector"]
+    )
+    result.validate(full=True)
+    expected_schema = (
+        decisions.schema.append(sector)
+        .append(pa.field("observation_date", pa.date32()))
+        .append(pa.field("available_at", UTC_NS))
+    )
+    assert result.schema.equals(expected_schema, check_metadata=True)
+    assert result.select(decisions.column_names).equals(decisions)
+    assert result["sector"].to_pylist() == [names[i] if T + i <= cutoff else None for i in order]
+    assert result["available_at"].cast(pa.int64()).to_pylist() == [
+        T + i if T + i <= cutoff else None for i in order
+    ]
+    assert result["observation_date"].to_pylist() == [
+        _day(7) if T + i <= cutoff else None for i in order
+    ]
+    assert result["sector"].num_chunks <= 8
+
+
 def test_duplicate_keys_are_rejected_even_without_matches(inputs):
     decisions, versions = inputs
     later = decisions.set_column(2, "decision_at", pa.array([_instant(8, 10)]))

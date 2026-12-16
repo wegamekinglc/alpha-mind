@@ -46,14 +46,25 @@ def interp_values_2d(
     interval: float = 0.5,
 ) -> np.ndarray:
     res = x.copy()
-    length, width = x.shape
-    max_cat = np.max(groups)
+    # Collect rows in input order so tied tail values keep their original ranks.
+    # Fitted indices can have gaps when transform sees only a subset of groups.
+    counts = np.zeros(np.max(groups) + 1, dtype=np.intp)
+    for group in groups:
+        counts[group] += 1
+    # Each offset advances from its group's start to its exclusive end.
+    offsets = np.cumsum(counts) - counts
+    order = np.empty(len(groups), dtype=np.intp)
+    for row, group in enumerate(groups):
+        order[offsets[group]] = row
+        offsets[group] += 1
 
-    for k in range(max_cat + 1):
-        target_idx = np.where(groups == k)[0].flatten()
-        if target_idx.size == 0:
+    start = 0
+    for end in offsets:
+        if end == start:
             continue
-        for j in range(width):
+        target_idx = order[start:end]
+        start = end
+        for j in range(x.shape[1]):
             target_x = x[target_idx, j]
             target_res = target_x.copy()
             mean = mean_values[target_idx[0], j]
