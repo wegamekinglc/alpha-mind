@@ -41,7 +41,14 @@ executor.set_current(executed)
 executor.update({"return": realized_return})
 ```
 
-No scaling is applied until the return window is full. Afterward, the executor multiplies target weights by `target_vol / volatility * average_leverage`, using the sample standard deviation of returns and the mean gross leverage over the stored window. The multiplier is 1.0 when volatility is zero. Every `set_current` records gross leverage, and `update` appends one realized portfolio return.
+No scaling is applied until the return window is full. Afterward, the executor multiplies target weights by `target_vol / volatility * average_leverage`, using the sample standard deviation of returns and the mean gross leverage of the positions that generated those returns. The multiplier is 1.0 when volatility is zero.
+
+Each `set_current` records the gross leverage of the executed holdings. By
+default, `update` pairs the return with the latest recorded leverage, or 1.0
+before any holdings are recorded. For delayed settlement use
+`executor.update({"return": realized_return, "leverage": original_gross})`.
+The database [strategy](strategy-backtesting.md#return-feedback) supplies both
+values for each completed window.
 
 ## ExecutionPipeline
 

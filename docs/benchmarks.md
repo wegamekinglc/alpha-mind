@@ -1,6 +1,6 @@
 # Benchmarks and Scheduled Jobs
 
-The benchmark command provides reproducible microbenchmarks covering preprocessing, ranked and percentage portfolios, full-history turnover, calc-flow, Parquet I/O, and bar backtesting. It prints a summary to the terminal and writes JSON and Markdown reports.
+The benchmark command provides reproducible microbenchmarks covering preprocessing, ranked and percentage portfolios, full-history turnover, calc-flow, Parquet I/O, bar backtesting, and time-aware research. It prints a summary to the terminal and writes JSON and Markdown reports.
 
 ## Local execution
 
@@ -28,7 +28,47 @@ uv run alphamind-benchmarks \
   --output benchmark-results
 ```
 
-Available `--case` values are `winsorize`, `winsorize_grouped_interp`, `winsorize_grouped_interp_shuffled`, `winsorize_grouped_interp_sparse`, `standardize`, `neutralize`, `rank_build`, `percent_build`, `calc_flow`, `calc_flow_shift`, `turnover`, `parquet`, `backtest_daily`, and `backtest_intraday`.
+The original `--case` values are `winsorize`, `winsorize_grouped_interp`, `winsorize_grouped_interp_shuffled`, `winsorize_grouped_interp_sparse`, `standardize`, `neutralize`, `rank_build`, `percent_build`, `calc_flow`, `calc_flow_shift`, `turnover`, `parquet`, `backtest_daily`, and `backtest_intraday`.
+
+## Research workloads
+
+The default suite and scheduled job also include the following cases. Run
+a subset by repeating `--case`.
+
+```bash
+uv run --frozen alphamind-benchmarks --size 10000 --samples 10 --warmup 3 \
+    --case research_membership --case research_uniqueness \
+    --case research_walk_forward --case research_cpcv --case research_importance \
+    --case research_barriers --case research_portfolio \
+    --case research_selection --case research_hrp \
+    --output benchmark-results/research
+```
+
+The [factories](../src/alphamind/benchmarks/research.py) prepare seeded
+Arrow data once, outside the timer. Panel cases shuffle security rows
+across up to 24 observed dates. A partial final security retains its own
+shorter history. Training cases use two features and three-observation
+labels. The last two cases use eight aligned strategy return streams.
+No SQL calls, file output or input generation are timed in this group.
+
+| Case | Timed work | Minimum rows |
+| --- | --- | ---: |
+| `research_membership` | Grouped rank with a changing membership mask, a lag of that rank and row alignment | 1 |
+| `research_uniqueness` | Per-security overlap counts and mean-one event weights | 1 |
+| `research_walk_forward` | Linear refits from 12 initial dates, four-date test blocks, fold-local uniqueness and daily IC | 16 |
+| `research_cpcv` | Six groups, two held out, 15 purged refits, assembly and scoring of five paths | 16 |
+| `research_importance` | Forward fits, within-date permutation, isolated-feature and drop-feature refits | 16 |
+| `research_barriers` | First-touch search using close prices, 2% barriers and a five-observation horizon | 1 |
+| `research_portfolio` | Key alignment of reversed risk rows, turnover, 10 bps fees, NAV and attribution | 1 |
+| `research_selection` | Eight-block symmetric selection, 70 train/test complements and rank logits | 8 |
+| `research_hrp` | Shared-calendar validation, covariance, clustering and recursive allocation | 2 |
+
+For smoke tests below a case's minimum, the runner raises its input size
+to the minimum and reports the actual size. Throughput counts original
+panel rows once, including for CPCV. Selection and HRP count shared periods.
+Compare the same case and row count across revisions. Use warmups to exclude
+first-time compilation. Keep the raw timings to distinguish run-to-run noise
+from reproducible changes.
 
 ## Grouped interpolation workloads
 

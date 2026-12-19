@@ -185,6 +185,10 @@ Common queries:
 
 Range interfaces accept `start_date` and `end_date`, or explicit `dates`. Pass explicit dates in chronological order when fetching returns. The return queries extend the market-data read past the last requested date to fill the forward window. A row is returned only when every required observation is available. See [Return horizons and frequency](calendar.md#return-horizons-and-frequency).
 
+`fetch_factor_range` applies the dated universe at each
+[cross-sectional operation](factor-expressions.md#cross-sectional-groups).
+Raw lookbacks can use observations before entry within the requested date range.
+
 ### Forward return window end dates
 
 ```python
@@ -203,6 +207,11 @@ adds `label_end_date`, a UTC microsecond timestamp like `trade_date`. Use the
 flag for absolute security returns. Combining it with a non-null `benchmark`
 raises `ValueError`.
 
+For one decision date and an explicit list of codes, use
+`engine.fetch_dx_return(ref_date, codes, include_label_end_date=True)`.
+This adds the same end date to the default `code` and `dx` columns. It also
+works for holdings that have left the current universe.
+
 Within each security's market observations, the window starts `offset + 1`
 rows after the sample and includes `horizon + 1` rows. The engine sums the log
 returns of those rows into `dx` and takes the last row's trading date as
@@ -210,6 +219,14 @@ returns of those rows into `dx` and takes the last row's trading date as
 the window end later for one security. Incomplete windows are omitted. The
 [training cutoff](machine-learning.md#training-with-completed-return-labels)
 uses this date to decide whether the label can enter the training window.
+
+For [purged validation](machine-learning.md#purged-validation), request
+`fetch_dx_return_range(..., include_label_window=True)`. Its columns are
+`trade_date`, `code`, `dx`, `label_start`, `label_end_date`. The two UTC
+timestamps identify the first and last **return observations** in the SQL
+window, inclusive. Both flags can be enabled together for absolute returns.
+Left-join labels onto dated features to retain prediction rows with incomplete
+windows. The label's publication time can be supplied separately in the panel.
 
 ## Risk models and data packages
 

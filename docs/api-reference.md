@@ -76,9 +76,11 @@ The MySQL and PostgreSQL `SqlEngine` query families include `fetch_codes*`, `fet
 
 The MySQL, PostgreSQL, and ClickHouse engines provide `create_intraday_tables`, `write_intraday_bars`, `write_intraday_targets`, `fetch_intraday_bars`, `fetch_intraday_targets`, and `fetch_intraday_data`. See [Intraday bar and target storage](databases.md#intraday-bar-and-target-storage).
 
-`fetch_dx_return_range(..., include_label_end_date=True)` adds the actual
+`fetch_dx_return(..., include_label_end_date=True)` and
+`fetch_dx_return_range(..., include_label_end_date=True)` add the actual
 window end date for each absolute forward return. See
 [Forward return window end dates](databases.md#forward-return-window-end-dates).
+The range query also accepts `include_label_window=True` for both endpoints.
 
 `ArrowSQLRepository` provides `create_all`, `read`, and `write`. See [Databases](databases.md) and [Universes](universes.md) for details.
 
@@ -90,7 +92,10 @@ window end date for each absolute forward return. See
 | `alphamind.analysis.factoranalysis` | `factor_analysis`, `er_portfolio_analysis` |
 | `alphamind.analysis.crosssetctions` | `cross_section_analysis`, `cs_impl` |
 | `alphamind.analysis.calculators` | `calculate_turn_over` |
-| `alphamind.analysis.riskanalysis` | `risk_analysis` |
+| `alphamind.analysis.riskanalysis` | `risk_analysis` with optional `return_factor_returns=True` |
+| `alphamind.analysis.reporting` | `return_report`, `portfolio_report`, `replay_predictions` |
+| `alphamind.analysis.experiments` | `compare_predictions`, `block_mean_interval`, `out_of_sample_importance` |
+| `alphamind.analysis.selection` | `compare_returns`, `probabilistic_sharpe_ratio`, `deflated_sharpe_ratio`, `probability_of_backtest_overfitting` |
 | `alphamind.analysis.perfanalysis` | `perf_attribution_by_pos`, `aggregate_attribution` |
 | `alphamind.settlement.simplesettle` | `simple_settle` |
 
@@ -108,6 +113,7 @@ Note that `crosssetctions` is a historical spelling in the current source. See [
 | `alphamind.portfolio.meanvariancebuilder` | `mean_variance_builder`, `target_vol_builder` |
 | `alphamind.portfolio.optimizers` | `LPOptimizer`, `L1LPOptimizer`, `QuadraticOptimizer`, `TargetVolOptimizer` |
 | `alphamind.portfolio.constraints` | `BoundaryDirection`, `BoundaryType`, `BoundaryImpl`, `BoxBoundary`, `LinearConstraints`, `create_box_bounds`; legacy `Constraints` |
+| `alphamind.portfolio.hrp` | `hierarchical_risk_parity`, `rolling_allocations` |
 | `alphamind.portfolio.evolver` | `evolve_positions` |
 
 `longshortbulder` is also a historical spelling in the current source. All numerical optimizer classes default to reusable DPP models with Clarabel; call `solve(...)` to update parameters on a cached instance. See [Risk models](risk-models.md) and [Portfolio construction](portfolio-construction.md) for details.
@@ -131,11 +137,32 @@ See [Executors](execution.md) for details.
 | `alphamind.model` | `ConstLinearModel`, `LinearRegression`, `LassoRegression`, `LogisticRegression`, `NvSVRModel`, `RandomForestRegressor`, `RandomForestClassifier`, `XGBRegressor`, `XGBClassifier`, `XGBTrainer`, `load_model` |
 | `alphamind.model.composer` | `train_model`, `predict_by_model`, `Composer`, `DataMeta` |
 | `alphamind.model.data_preparing` | `prepare_data`, `batch_processing`, `fetch_data_package`, `fetch_train_phase`, `fetch_predict_phase` |
+| `alphamind.model.validation` | `sample_index`, `TimeFold`, `walk_forward_splits`, `purged_kfold_splits`, `combinatorial_purged_splits` |
+| `alphamind.model.evaluation` | `run_walk_forward`, `run_cpcv`, `daily_ic` |
+| `alphamind.model.sampling` | `sample_uniqueness`, `sequential_bootstrap` |
+| `alphamind.model.labeling` | `triple_barrier_labels`, `meta_labels` |
 
 The common model interface is `fit(x, y)`, `predict(x)`, `score(x, y)`, and `ic(x, y)`. See [Machine learning](machine-learning.md) for details.
 
 `fetch_predict_phase(...)` produces a
 [reference-date cross-section](machine-learning.md#prediction-at-the-reference-date).
+
+Trainable models accept `fit(x, y, sample_weight=weights)`. The native
+`XGBTrainer` accepts `eval_set=(valid_x, valid_y)` and `eval_sample_weight`.
+Its `feature_importance(method="weight")` returns an Arrow table.
+See [native XGBoost validation](machine-learning.md#native-xgboost-validation).
+
+The [walk-forward functions](machine-learning.md#walk-forward-validation),
+`sample_index`, `purged_kfold_splits` and `daily_ic` are also exported from
+`alphamind.api`. The splitters yield `TimeFold` objects with Arrow row
+indices for `panel.take(fold.train)` and `panel.take(fold.test)`.
+
+Binary classifiers expose `predict_probability(x, positive_class=...)`.
+See [Research validation](research-validation.md) for the shared runner options, Arrow schemas and accounting assumptions. The functions in the reporting, experiments, selection, sampling, labeling and HRP modules above, `run_cpcv` and `combinatorial_purged_splits` are exported from `alphamind.api`.
+
+`prepare_data(..., include_unlabeled=True)` preserves
+[prediction rows with missing labels](machine-learning.md#prediction-rows-with-missing-labels).
+`fetch_data_package` uses this mode for its prediction buckets.
 
 `DataMeta(..., label_cutoff="prior_session")` and
 `fetch_train_phase(..., label_cutoff="prior_session")` opt in to

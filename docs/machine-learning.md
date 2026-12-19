@@ -52,6 +52,168 @@ ic = model.ic(x_train, y_train)
 
 `fit` selects only the columns corresponding to `model.features`, so the input Arrow table may also carry `trade_date`, `code`, and labels. `predict` returns a NumPy array; construct an Arrow table for external tabular results.
 
+For single-output training and IC, provide targets of shape `(n,)` or
+`(n, 1)`. IC calls the model's public prediction method. It returns `NaN`
+for fewer than two pairs, nonfinite values or a constant vector.
+
+Trainable models accept a keyword-only `sample_weight` vector with one finite,
+nonnegative value per row and a positive total. Pass weights in input order.
+`train_model` accepts weights and explicit validation with caller-supplied
+`x_values` and `y_values`. Fixed-weight models cannot consume fit options.
+
+## Walk-forward validation
+
+Start with a daily Arrow panel of point-in-time features and one target per
+security and date. The example trains a new linear model for each test date.
+It leaves the last target unknown to demonstrate prediction before settlement.
+
+```python
+import datetime as dt
+import pyarrow as pa
+from alphamind.api import LinearRegression, run_walk_forward
+
+days = [dt.date(2026, 1, day) for day in (5, 6, 7, 8, 9, 12, 13, 14)]
+panel = pa.table(
+    {
+        "trade_date": [day for day in days for _ in range(3)],
+        "code": ["A", "B", "C"] * 8,
+        "signal": [-1.0, 0.0, 1.0] * 8,
+        "label_start": [day for day in days[1:] + [None] for _ in range(3)],
+        "label_end_date": [day for day in days[1:] + [None] for _ in range(3)],
+        "dx": [-0.01, 0.002, 0.012] * 7 + [None] * 3,
+    }
+)
+run = run_walk_forward(
+    panel,
+    LinearRegression(features=["signal"], fit_intercept=True),
+    trial_id="linear-01",
+    min_train_dates=4,
+    data_version="toy-1",
+)
+assert run["folds"]["train_rows"].to_pylist() == [9, 12, 15, 18]
+assert run["predictions"].num_rows == 12
+assert run["metrics"]["coverage"][-1].as_py() == 0.0
+```
+
+`sample_index(panel)` checks unique, non-null `(trade_date, code)` keys,
+preserves the code type and returns metadata sorted by these keys. Its
+`row_index` is the zero-based position in the supplied table. Times use UTC
+microseconds. Supply the actual publication times when available.
+
+| Field | Meaning |
+| --- | --- |
+| `trade_date` | UTC midnight of the decision day |
+| `decision_at` | Decision timestamp on that day, defaulting to `trade_date` |
+| `feature_available_at` | Latest availability of the features and membership, defaulting to `trade_date`. Must be no later than the decision. |
+| `label_start`, `label_end_date` | Inclusive return observations after the decision. The end column is required. An unknown end cannot enter forward training. |
+| `label_available_at` | Publication time at or after the end. A supplied null excludes the row from forward training. |
+
+`walk_forward_splits(panel, min_train_dates=4, train_dates=None, test_dates=1)`
+reserves the first four observed dates before the first prediction. An expanding
+window uses all prior dates. Set `train_dates` to a rolling window at least as
+large as `min_train_dates`. Each consecutive test block shares a model trained
+at its first decision. A shorter final block is retained. With explicit
+publication times, a training label must be available strictly before the
+earliest decision in the block. Otherwise its end must precede the first test
+day. A window without eligible training labels raises `ValueError`.
+
+`run_walk_forward` uses the same splits. The default target is `dx`.
+Use `target="target"` for a separate model target and `sample_weight="weight"`
+for a panel column. It drops nonfinite training targets and keeps all test
+rows. Prepare causal features upstream. The runner does not fit a scaler or
+verify the provenance of a supplied feature.
+
+| Result | Contents |
+| --- | --- |
+| `trials` | Trial ID, model parameters, features, split settings, optional hypothesis and version strings, status and error category |
+| `folds` | Model and fold IDs, training, validation and test dates, maturity exclusions, sample counts and native boosting rounds |
+| `predictions` | Per-date, per-code predictions with target, supplied timing fields, IDs and raw `dx` when present |
+| `metrics` | Daily Pearson IC, average-tie Rank IC, finite pair count, total rows, coverage and status |
+
+Pass `output_dir` to write each table to a separate Parquet file under a new
+directory named for `trial_id`. Use a fresh ID for each attempt. Existing
+directories are never overwritten. After registration, a failed run records
+the exception type, failing stage, test date for fit or prediction failures,
+and completed folds, then re-raises. Supply `code_version`,
+`data_version` and `hypothesis` to identify the research inputs. These records
+contain evaluation results. Keep the source data and fitted models separately
+when required for replay.
+
+Use `daily_ic(predictions)` for a single trial with unique date and code
+keys and columns `prediction` and `target`. Nonfinite pairs reduce coverage.
+Correlations are null when the status is `insufficient` or `constant`.
+
+For fold-local uniqueness weights, calibrated binary probabilities, CPCV paths,
+paired comparisons and feature diagnostics, see
+[Research validation and strategy comparisons](research-validation.md).
+
+## Purged validation
+
+`purged_kfold_splits(panel, n_splits=5, embargo=0)` groups consecutive
+observed dates into folds. Each fold holds out all securities on its test
+dates. It removes a training row if its closed return interval intersects any
+test interval, including across securities. Gaps between test intervals stay
+eligible. The embargo excludes the specified number of observed dates after
+the latest test label end. This diagnostic can train on dates after the test
+period. Use walk-forward evaluation for chronological deployment simulations.
+
+Both splitters yield `TimeFold` objects. The indices refer to the original
+input and select rows in ascending date and code order. Purging needs both
+actual endpoints, for example from the [SQL range query](databases.md#forward-return-window-end-dates).
+
+```python
+from alphamind.api import purged_kfold_splits
+
+complete = panel.slice(0, 21)
+for fold in purged_kfold_splits(complete, n_splits=3, embargo=1):
+    training = complete.take(fold.train)
+    testing = complete.take(fold.test)
+    assert training.num_rows and testing.num_rows
+```
+
+## Native XGBoost validation
+
+```python
+from alphamind.api import XGBTrainer
+
+tree = XGBTrainer(
+    features=["signal"],
+    objective="reg:squarederror",
+    n_estimators=15,
+    early_stopping_rounds=2,
+    eval_metric="rmse",
+)
+training, validation = panel.slice(0, 12), panel.slice(15, 6)
+tree.fit(training, training["dx"].to_numpy(), eval_set=(validation, validation["dx"].to_numpy()))
+importance = tree.feature_importance("gain")
+```
+
+An explicit `eval_set` is a single pair. Both tables must either carry
+`trade_date` or omit it. Dated training observations and supplied label
+end and publication times must precede the validation period. Pass a separate
+`eval_sample_weight` for the explicit validation set.
+
+Alternatively set `eval_sample` to the number of trailing dates or a fraction
+of distinct dates rounded up. This mode keeps each date together and filters
+immature training labels when timing columns are present. For undated input,
+it warns and takes trailing rows in input order. Provide dates to guarantee
+whole cross-sections. Early stopping requires one of these validation sources.
+
+When `DataMeta` fetches a training window for an `XGBTrainer` with
+`eval_sample`, it requests `fetch_train_phase(..., validation_size=...)`.
+This splits before preprocessing and returns separate `train` and `validation`
+parts with an aligned Arrow `index`. `train_model` returns the fitting subset
+as its training arrays. Enable `label_cutoff="prior_session"` to check actual
+end dates at both levels. The legacy SQL path only provides sample dates.
+
+Native predictions and importances use the best iteration plus one when
+early stopping is active. The trainer saves the validation boundaries,
+objective and iteration limit. Older artifacts keep their full-tree prediction
+behavior. `importances` returns split counts aligned with `model.features`,
+including zeros. `feature_importance(method="weight")` returns `feature`,
+`method` and `value` in that same order. Native `score` uses R² for
+`reg:*` objectives and accuracy for binary or multiclass classification.
+
 ## Using Composer
 
 `train_model` and `predict_by_model` process Arrow data directly:
@@ -121,6 +283,22 @@ matching row order. Use `code` to align assets. The result also includes
 `x_names` in feature-column order. If there are no eligible rows or the
 latest eligible date differs from the reference date, the table and arrays
 are empty.
+
+### Prediction rows with missing labels
+
+`prepare_data` returns labeled rows by default. With
+`include_unlabeled=True`, missing future returns leave a null `dx` alongside
+the corresponding feature row. `fetch_data_package` uses this mode. For each
+prediction date it retains eligible codes and features even if the entire
+date lacks returns. Its numerical prediction targets use `NaN` for unavailable
+labels. The Arrow settlement table retains the source values and nulls.
+
+Batch training excludes nonfinite labels before preprocessing and raises
+`ValueError` for a window with no eligible labels. Both this path and the
+default `fetch_train_phase` align the features, labels, codes and required
+risk records on unique `(trade_date, code)` keys in ascending order. A missing
+required risk record removes the whole sample even when neutralization is off.
+Filtering missing labels alone does not check when a return became observable.
 
 ### Training with completed return labels
 

@@ -20,7 +20,7 @@ Without `--output`, artifacts are written to `examples/parquet_demo/output/`. Re
 | `create_inputs` | Generate the research panel, risk exposures, covariance, idiosyncratic variance, and trading calendar |
 | `calculate_features` | Calculate ranks, percentiles, three-day means, and one-day lags with calc-flow |
 | `process_features` | Winsorize, standardize, SIZE-neutralize, and restandardize each trading-day cross-section |
-| `train_and_predict` | Train a linear regression on the first 251 valid cross-sections and predict the final cross-section |
+| `train_and_predict` | Use [walk-forward validation](../../docs/machine-learning.md#walk-forward-validation) to fit a linear regression on 250 cross-sections and predict the final date. The preceding date's return ends on the prediction date and is excluded from training. |
 | `run_file_backtest` | Run a 252-period ranked portfolio, select 500 securities per period, apply execution-threshold controls, and calculate returns and turnover |
 | `optimize_latest` | Build a factor risk model and solve a mean-variance portfolio with total-weight and SIZE constraints |
 | `analyze_results` | Calculate four-quantile returns, industry settlement, security-level risk attribution, and daily portfolio attribution |
@@ -32,7 +32,21 @@ The `dx` label is the log return from each decision date's close to the next
 trading day's close. The last decision uses a separately seeded synthetic
 next-day return for its label; that extra day does not add a price or feature
 row to the research panel. The demo's threshold-execution loop reports the
-weighted sum of those security log returns on each decision date.
+log of one plus the executed portfolio's weighted simple return. Security
+settlement and return contributions use simple returns. The historical
+`risk_contributions.parquet` filename holds daily active factor exposures.
+
+## Separate research study
+
+Run the [model comparison](research.py) with a fresh output directory.
+
+```bash
+uv run --frozen python examples/parquet_demo/research.py --output /tmp/alpha-mind-study
+```
+
+This smaller study writes its own panel, development and holdout trials,
+portfolio ledgers and diagnostics. See [Research validation](../../docs/research-validation.md)
+for the assumptions, output layout and examples.
 
 ## The 20 functional artifacts
 
