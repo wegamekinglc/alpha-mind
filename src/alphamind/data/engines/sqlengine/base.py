@@ -198,14 +198,14 @@ class SqlEngineBase:
         return universe.query(self, start_date, end_date, dates)
 
     @staticmethod
-    def _join_universe(data, members):
+    def _join_universe(data, members, *, join_type="inner"):
         keys = ["trade_date", "code"]
         code = data.schema.field("code")
         member_code = members.schema.field("code")
         if code.type == member_code.type or not all(
             pa.types.is_signed_integer(field.type) for field in (code, member_code)
         ):
-            return data.join(members, keys=keys, join_type="inner")
+            return data.join(members, keys=keys, join_type=join_type)
 
         # Widen for matching so membership codes outside the source key range cannot alias.
         common_type = max((code.type, member_code.type), key=lambda dtype: dtype.bit_width)
@@ -219,14 +219,16 @@ class SqlEngineBase:
             member_code.with_type(common_type),
             pc.cast(members["code"], common_type),
         )
-        matched = left.join(right, keys=keys, join_type="inner")
+        matched = left.join(right, keys=keys, join_type=join_type)
         return matched.set_column(
             matched.schema.get_field_index("code"),
             code,
             pc.cast(matched["code"], code.type),
         )
 
-    def _forward_returns(self, data, horizon, offset, *, include_label_end_date=False):
+    def _forward_returns(
+        self, data, horizon, offset, *, include_label_end_date=False, include_label_window=False
+    ):
         table = as_arrow(data)
         first = offset + 1
         last = first + horizon
@@ -234,15 +236,18 @@ class SqlEngineBase:
         frame = f"""PARTITION BY code ORDER BY trade_date
                     ROWS BETWEEN {first} FOLLOWING AND {last} FOLLOWING"""
         columns = ["trade_date", "code", "dx"]
-        end_date_sql = ""
-        if include_label_end_date:
-            end_date_sql = f", LAST_VALUE(trade_date) OVER ({frame}) AS label_end_date"
+        window_sql = ""
+        if include_label_window:
+            window_sql += f", FIRST_VALUE(trade_date) OVER ({frame}) AS label_start"
+            columns.append("label_start")
+        if include_label_end_date or include_label_window:
+            window_sql += f", LAST_VALUE(trade_date) OVER ({frame}) AS label_end_date"
             columns.append("label_end_date")
         query = f"""
             SELECT trade_date, code,
                    SUM(LN(1 + "chgPct" / {scale})) OVER ({frame}) AS dx,
                    COUNT("chgPct") OVER ({frame}) AS samples
-                   {end_date_sql}
+                   {window_sql}
             FROM input
             ORDER BY trade_date, code
         """
@@ -269,7 +274,11 @@ class SqlEngineBase:
         pre_process=None,
         post_process=None,
         benchmark=None,
+        *,
+        include_label_end_date=False,
     ):
+        if include_label_end_date and benchmark is not None:
+            raise ValueError("label_end_date is only available for absolute returns")
         market = self.models.Market
         end_date = expiry_date or self._calendar_boundary(
             market.trade_date, ref_date, f"{1 + horizon + offset}b"
@@ -285,7 +294,9 @@ class SqlEngineBase:
             )
             .order_by(market.trade_date, market.code)
         )
-        result = self._forward_returns(self._read(query), horizon, offset)
+        result = self._forward_returns(
+            self._read(query), horizon, offset, include_label_end_date=include_label_end_date
+        )
         result = result.filter(pc.equal(result["trade_date"], timestamp_scalar(ref_date)))
         if benchmark is not None:
             index_return = self.fetch_dx_return_index(
@@ -304,7 +315,9 @@ class SqlEngineBase:
                 post_process=post_process,
             )
             result = with_column(result, "dx", values[:, 0])
-        return result.select(["code", "dx"])
+        return result.select(
+            ["code", "dx", "label_end_date"] if include_label_end_date else ["code", "dx"]
+        )
 
     def fetch_dx_return_index(self, ref_date, index_code, expiry_date=None, horizon=0, offset=0):
         market = self.models.IndexMarket
@@ -338,9 +351,10 @@ class SqlEngineBase:
         benchmark=None,
         *,
         include_label_end_date=False,
+        include_label_window=False,
     ):
-        if include_label_end_date and benchmark is not None:
-            raise ValueError("label_end_date is only available for absolute returns")
+        if (include_label_end_date or include_label_window) and benchmark is not None:
+            raise ValueError("Label window dates are only available for absolute returns")
         if dates is not None:
             start_date, end_date = dates[0], dates[-1]
         universe_data = self.fetch_codes_range(universe, start_date, end_date, dates)
@@ -359,7 +373,11 @@ class SqlEngineBase:
             .order_by(market.trade_date, market.code)
         )
         result = self._forward_returns(
-            self._read(query), horizon, offset, include_label_end_date=include_label_end_date
+            self._read(query),
+            horizon,
+            offset,
+            include_label_end_date=include_label_end_date,
+            include_label_window=include_label_window,
         )
         result = self._join_universe(result, universe_data)
         if benchmark is not None:
@@ -436,16 +454,21 @@ class SqlEngineBase:
         return self._read(query)
 
     @staticmethod
-    def _transformed_factors(transformer, data):
+    def _transformed_factors(transformer, data, *, membership=None):
         table = drop_duplicates(
             replace_inf(data).sort_by([("trade_date", "ascending"), ("code", "ascending")]),
             ["trade_date", "code"],
         )
         table = drop_nulls(table, ["trade_date", "code"], drop_nan=False)
+        if membership is not None:
+            transformer = transformer._with_membership(membership)
         transformed = transformer.transform("code", table)
         if transformed.num_rows != table.num_rows:
-            # Ordered expressions also discard rows with null cross-section keys.
-            table = drop_nulls(table, sorted(transformer._group_fields()), drop_nan=False)
+            # Let the expression engine infer types even if all group keys are null.
+            table = drop_nulls(table, transformer.group_fields, drop_nan=False)
+        if membership is not None:
+            transformed = transformed.filter(table[membership])
+            table = table.filter(table[membership])
         for name in ("trade_date", "code", "chgPct", "secShortName"):
             transformed = with_column(transformed, name, table[name])
         return transformed.select(
@@ -476,6 +499,14 @@ class SqlEngineBase:
             data = data.join(
                 as_arrow(external_data), keys=["trade_date", "code"], join_type="inner"
             )
+        if transformer.has_cross_section:
+            marker = "__alpha_member"
+            while marker in data.column_names:
+                marker = "_" + marker
+            members = universe_data.append_column(marker, pa.repeat(True, universe_data.num_rows))
+            data = self._join_universe(data, members, join_type="left outer")
+            data = with_column(data, marker, pc.is_valid(data[marker]))
+            return self._transformed_factors(transformer, data, membership=marker)
         result = self._transformed_factors(transformer, data)
         return self._join_universe(result, universe_data)
 

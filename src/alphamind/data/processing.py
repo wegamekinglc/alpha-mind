@@ -27,7 +27,7 @@ def factor_processing(
             new_factors = p(new_factors, groups=groups)
 
     if risk_factors is not None:
-        risk_factors = risk_factors[:, risk_factors.sum(axis=0) != 0]
+        risk_factors = risk_factors[:, np.any(risk_factors != 0, axis=0)]
         new_factors = neutralize(risk_factors, new_factors, groups=groups)
 
     if post_process:

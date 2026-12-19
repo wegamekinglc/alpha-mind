@@ -6,7 +6,7 @@ import pyarrow as pa
 import pytest
 
 from alphamind.data.transformer import Transformer
-from alphamind.formula import LAST, MA, SHIFT, CSQuantiles, CSRank
+from alphamind.formula import LAST, MA, SHIFT, CSBottomN, CSQuantiles, CSRank, CSRes
 from alphamind.utilities import decode, encode
 
 
@@ -162,3 +162,35 @@ def test_calc_flow_temporal_expressions_and_serialization():
     assert result["lag"].to_pylist() == [None, None, 1.0, 3.0]
     assert result["mean"].to_pylist() == [None, None, 1.5, 3.5]
     np.testing.assert_array_equal(transformer.dependency, ["x"])
+
+
+@pytest.mark.parametrize("mixed_groups", [False, True])
+def test_membership_masks_cross_sections_but_preserves_raw_panel(mixed_groups):
+    day = dt.date(2026, 1, 5)
+    panel = pa.table(
+        {
+            "trade_date": [day] * 4,
+            "code": ["C", "B", "A", "D"],
+            "sector": ["Bank", "Bank", "Bank", "Auto"],
+            "x": [-10.0, 4.0, 2.0, 1.0],
+            "risk": [3.0, 2.0, 1.0, 0.5],
+            "is_member": [False, True, True, True],
+        }
+    )
+    factors = {"raw": "x", "bottom": CSBottomN("x", 1, groups="sector")}
+    if mixed_groups:
+        factors["residual"] = CSRes("x", "risk")
+        factors["difference"] = CSRank("x") - CSRank("x", groups="sector")
+    result = Transformer(factors).transform("code", panel, membership="is_member")
+    assert result["raw"].to_pylist() == [2.0, 4.0, -10.0, 1.0]
+    assert result["bottom"].to_pylist() == [True, False, None, True]
+    if mixed_groups:
+        assert result["difference"].to_pylist() == [1.0, 1.0, None, 0.0]
+        assert result["residual"][2].as_py() is None
+        np.testing.assert_allclose(result["residual"].drop_null().to_numpy(), 0.0, atol=1e-12)
+
+
+def test_nested_rank_must_not_satisfy_a_missing_history_field():
+    factors = {"nested": SHIFT(CSRank("x"), 1), "unavailable": "__alpha_history_0"}
+    with pytest.raises(cf.CompileError, match="unknown field"):
+        Transformer(factors).transform("code", sample_table())

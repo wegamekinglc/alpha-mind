@@ -8,6 +8,15 @@ import numpy as np
 from sklearn.linear_model import LinearRegression
 
 from alphamind.data.neutralize import neutralize
+from alphamind.data.processing import factor_processing
+
+
+def test_processing_keeps_centered_risk_and_ignores_zero_columns():
+    x = np.array([[-1.0], [1.0]])
+    risks = np.column_stack((np.ones(2), x, np.zeros(2)))
+    np.testing.assert_allclose(factor_processing(x, risk_factors=risks), 0.0, atol=1e-12)
+    np.testing.assert_allclose(factor_processing(x, risk_factors=np.zeros((2, 1))), x)
+    assert factor_processing(x.ravel(), risk_factors=np.zeros((2, 1))).shape == (2, 1)
 
 
 class TestNeutralize:

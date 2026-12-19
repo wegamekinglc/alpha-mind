@@ -51,6 +51,13 @@ def test_label_end_date_follows_actual_return_window(tmp_path, backend, codes, s
             result["trade_date"].type == result["label_end_date"].type == pa.timestamp("us", "UTC")
         )
         assert result["code"].to_pylist()[:2] == codes
+        windows = engine.fetch_dx_return_range(universe, **options, include_label_window=True)
+        assert windows.drop(["label_start"]).equals(result)
+        assert [day.day for day in windows["label_start"].to_pylist()[:2]] == [7, 8]
+        with pytest.raises(ValueError, match="absolute returns"):
+            engine.fetch_dx_return_range(
+                universe, **options, benchmark=300, include_label_window=True
+            )
         assert [day.day for day in result["label_end_date"].to_pylist()[:2]] == [8, 9]
         assert result["dx"].to_pylist()[:2] == pytest.approx(
             [math.log1p(0.02) + math.log1p(0.03), math.log1p(0.04) + math.log1p(0.05)]
@@ -59,3 +66,18 @@ def test_label_end_date_follows_actual_return_window(tmp_path, backend, codes, s
             engine.fetch_dx_return_range(
                 universe, **options, benchmark=300, include_label_end_date=True
             )
+        held = engine.fetch_dx_return(
+            dates[0],
+            codes,
+            horizon=1,
+            offset=1,
+            expiry_date=calendar_days[-1],
+            include_label_end_date=True,
+        )
+        assert held.equals(result.slice(0, 2).drop(["trade_date"]))
+        first = engine.fetch_dx_return(
+            "2026-01-05", codes[:1], horizon=1, offset=1, include_label_end_date=True
+        )
+        assert first.equals(held.slice(0, 1))
+        with pytest.raises(ValueError, match="absolute returns"):
+            engine.fetch_dx_return(dates[0], codes, benchmark=300, include_label_end_date=True)

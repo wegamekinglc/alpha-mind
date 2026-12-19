@@ -15,6 +15,7 @@ class TargetVolExecutor(ExecutorBase):
         self.window = window
         self.returns = deque(maxlen=window)
         self.leverages = deque(maxlen=window)
+        self._return_leverages = deque(maxlen=window)
         self.target_vol = target_vol
         self.multiplier = 1.0
 
@@ -27,7 +28,7 @@ class TargetVolExecutor(ExecutorBase):
                 turn_over = self.calc_turn_over(target_pos, self.current_pos)
             return turn_over, target_pos
         volatility = float(np.std(self.returns, ddof=1))
-        leverage = float(np.mean(self.leverages))
+        leverage = float(np.mean(self._return_leverages))
         self.multiplier = self.target_vol / volatility * leverage if volatility > 0 else 1.0
         weights = pc.multiply(target_pos["weight"], self.multiplier)
         candidate_pos = target_pos.set_column(
@@ -42,3 +43,8 @@ class TargetVolExecutor(ExecutorBase):
 
     def update(self, data_dict: dict):
         self.returns.append(float(data_dict["return"]))
+        # A delayed settlement may belong to a position older than current_pos.
+        leverage = data_dict.get("leverage")
+        if leverage is None:
+            leverage = self.leverages[-1] if self.leverages else 1.0
+        self._return_leverages.append(float(leverage))

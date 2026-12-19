@@ -23,7 +23,7 @@ from alphamind.data.engines.sqlengine.repository import ArrowSQLRepository
 from alphamind.data.engines.universe import Universe as UniverseQuery
 from alphamind.data.standardize import standardize
 from alphamind.data.transformer import Transformer
-from alphamind.formula import MA, SHIFT, CSRank
+from alphamind.formula import MA, SHIFT, CSQuantiles, CSRank, CSTopN
 
 DATES = [dt.datetime(2026, 1, day) for day in (5, 6, 7, 8)]
 CODES = [1, 2]
@@ -31,6 +31,51 @@ CODES = [1, 2]
 
 def repeated(values):
     return [value for value in values for _ in CODES]
+
+
+def test_factor_range_uses_membership_at_each_cross_section(postgres_schema_database):
+    with SqlEngine(postgres_schema_database, factor_tables=["factor_momentum"]) as engine:
+        with engine.engine.begin() as connection:
+            connection.execute(
+                sa.update(Universe)
+                .where(Universe.code == 1, Universe.trade_date == DATES[0])
+                .values(hs300=0)
+            )
+            connection.execute(sa.update(factor_table()).values(sector="Bank"))
+        factors = {
+            "rank": CSRank("EMA5D"),
+            "percentile": CSQuantiles("EMA5D"),
+            "top": CSTopN("EMA5D", 1),
+            "ma_rank": CSRank(MA(2, "EMA5D")),
+            "lag": SHIFT("EMA5D", 1),
+        }
+        universe = UniverseQuery("hs300")
+        first = engine.fetch_factor_range(universe, factors, dates=DATES[:1])
+        full = engine.fetch_factor_range(universe, factors, dates=DATES).sort_by(
+            [("trade_date", "ascending"), ("code", "ascending")]
+        )
+        assert first.equals(full.slice(0, 1))
+        assert full["rank"].to_pylist()[:3] == [1.0, 1.0, 2.0]
+        assert full["lag"].to_pylist()[:3] == [None, 1.0, 3.0]
+        assert full["ma_rank"].to_pylist()[:3] == [None, 1.0, 2.0]
+        lagged = engine.fetch_factor_range(
+            universe, {"lag_rank": SHIFT(CSRank("EMA5D"), 1)}, dates=DATES
+        ).sort_by([("trade_date", "ascending"), ("code", "ascending")])
+        assert lagged["lag_rank"].to_pylist()[:3] == [None, None, 1.0]
+
+        with engine.engine.begin() as connection:
+            connection.execute(
+                sa.update(Universe)
+                .where(Universe.code == 1, Universe.trade_date == DATES[2])
+                .values(hs300=0)
+            )
+        reentry = engine.fetch_factor_range(
+            universe,
+            {"mean_rank": MA(2, CSRank("EMA5D", groups="sector")), "lag": SHIFT("EMA5D", 1)},
+            dates=DATES,
+        ).sort_by([("trade_date", "ascending"), ("code", "ascending")])
+        assert reentry["mean_rank"].to_pylist() == [None, None, 1.5, 1.5, None, 1.5]
+        assert reentry["lag"].to_pylist()[-2:] == [3.0, 5.0]
 
 
 def factor_table():
@@ -123,6 +168,7 @@ def postgres_schema_database(tmp_path):
     repository.write(
         IndexComponent, with_dates({"indexCode": [300] * 8, "weight": [60.0, 40.0] * 4})
     )
+    engine.dispose()
     return url
 
 

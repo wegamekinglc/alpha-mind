@@ -17,6 +17,27 @@ from alphamind.data.transformer import Transformer
 from alphamind.utilities import alpha_logger, decode, encode, list_eq
 
 
+def _vector(values, length, name):
+    array = np.asarray(values)
+    if array.ndim == 2 and array.shape[1] == 1:
+        array = array[:, 0]
+    if array.ndim != 1 or len(array) != length:
+        raise ValueError(f"{name} must have shape ({length},) or ({length}, 1)")
+    return array
+
+
+def _weights(sample_weight, length):
+    weights = np.asarray(sample_weight, dtype=float)
+    if (
+        weights.shape != (length,)
+        or not np.isfinite(weights).all()
+        or np.any(weights < 0)
+        or not np.any(weights > 0)
+    ):
+        raise ValueError("sample_weight must be a finite nonnegative vector with positive total")
+    return weights
+
+
 class ModelBase(metaclass=abc.ABCMeta):
     def __init__(self, features=None, fit_target=None):
         if features is not None:
@@ -48,19 +69,40 @@ class ModelBase(metaclass=abc.ABCMeta):
             and encode(self.fit_target) == encode(rhs.fit_target)
         )
 
-    def fit(self, x, y: np.ndarray):
-        self.impl.fit(to_numpy(x, self.features, dtype=float), y.flatten())
+    def fit(self, x, y: np.ndarray, *, sample_weight=None):
+        values = to_numpy(x, self.features, dtype=float)
+        options = {}
+        if sample_weight is not None:
+            options["sample_weight"] = _weights(sample_weight, len(values))
+        self.impl.fit(values, _vector(y, len(values), "y"), **options)
         self.trained_time = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     def predict(self, x) -> np.ndarray:
         return self.impl.predict(to_numpy(x, self.features, dtype=float))
 
+    def predict_probability(self, x, *, positive_class) -> np.ndarray:
+        """Select the requested class by its fitted label, independent of column order."""
+        if not hasattr(self.impl, "predict_proba"):
+            raise ValueError("A fitted probability classifier is required")
+        classes = self.impl.classes_
+        matches = np.flatnonzero(classes == positive_class)
+        if len(classes) != 2 or len(matches) != 1:
+            raise ValueError("positive_class must identify one of two fitted classes")
+        return self.impl.predict_proba(to_numpy(x, self.features, dtype=float))[:, matches[0]]
+
     def score(self, x, y: np.ndarray) -> float:
-        return self.impl.score(to_numpy(x, self.features, dtype=float), y)
+        values = to_numpy(x, self.features, dtype=float)
+        return self.impl.score(values, _vector(y, len(values), "y"))
 
     def ic(self, x, y: np.ndarray) -> float:
-        predict_y = self.impl.predict(to_numpy(x, self.features, dtype=float))
-        return np.corrcoef(predict_y, y)[0, 1]
+        prediction = self.predict(x)
+        prediction = _vector(prediction, len(prediction), "prediction")
+        target = _vector(y, len(prediction), "y")
+        if len(target) < 2 or any(
+            not np.isfinite(v).all() or np.all(v == v[0]) for v in (target, prediction)
+        ):
+            return np.nan
+        return float(np.corrcoef(prediction, target)[0, 1])
 
     @abc.abstractmethod
     def save(self) -> dict:
