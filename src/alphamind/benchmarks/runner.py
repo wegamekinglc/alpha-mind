@@ -15,6 +15,7 @@ import numpy as np
 import pyarrow as pa
 
 from alphamind.analysis.calculators import calculate_turn_over
+from alphamind.benchmarks import research
 from alphamind.data.arrow import read_parquet, write_parquet
 from alphamind.data.neutralize import neutralize
 from alphamind.data.standardize import standardize
@@ -221,6 +222,7 @@ WORKLOADS: dict[str, Callable[[int], Callable[[], object]]] = {
     "backtest_daily": lambda size: _backtest_operation(size, intraday=False),
     "backtest_intraday": lambda size: _backtest_operation(size, intraday=True),
     "parquet": _parquet_operation,
+    **research.WORKLOADS,
 }
 
 
@@ -231,6 +233,7 @@ def run_case(name: str, size: int, samples: int = 10, warmup: int = 3) -> dict:
         raise ValueError("samples must be positive")
     if warmup < 0:
         raise ValueError("warmup must be non-negative")
+    size = max(size, research.MIN_ROWS.get(name, 1))
     operation = WORKLOADS[name](size)
     for _ in range(warmup):
         operation()
