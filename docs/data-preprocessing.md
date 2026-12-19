@@ -37,7 +37,7 @@ for index, name in enumerate(["momentum", "value"]):
 The processing order is fixed:
 
 1. Run each `pre_process` step in order.
-2. When `risk_factors` is provided, drop columns whose sum across the supplied rows is exactly zero, then neutralize by regression. Centered risk columns can also meet that condition. To use them in the regression, call `neutralize` directly.
+2. When `risk_factors` is provided, drop only columns whose entries are all zero, then neutralize by regression. Centered exposures such as `[-1, 1]` remain in the regression.
 3. Run each `post_process` step in order.
 
 `groups` is passed to every processor and to the neutralization function for finer-grained processing. Use one integer group ID per row if neutralizing by group.

@@ -21,7 +21,7 @@ from alphamind.execution.naiveexecutor import NaiveExecutor
 from alphamind.execution.pipeline import ExecutionPipeline
 from alphamind.execution.thresholdexecutor import ThresholdExecutor
 from alphamind.formula import MA, SHIFT, CSQuantiles, CSRank
-from alphamind.model.composer import predict_by_model, train_model
+from alphamind.model.evaluation import run_walk_forward
 from alphamind.model.linearmodel import LinearRegression
 from alphamind.portfolio.evolver import evolve_positions
 from alphamind.portfolio.meanvariancebuilder import mean_variance_builder
@@ -53,14 +53,12 @@ def sections(table: pa.Table):
         yield dates[start].as_py(), ordered.slice(start, end - start)
 
 
-def create_inputs(output: Path) -> pa.Table:
+def create_inputs(output: Path, *, codes=CODES, backtest_days=N_BACKTEST_DAYS) -> pa.Table:
     start_date = "2026-01-05"
-    end_date = advanceDateByCalendar(
-        "china.sse", start_date, f"{N_BACKTEST_DAYS + WARMUP_DAYS - 1}b"
-    )
+    end_date = advanceDateByCalendar("china.sse", start_date, f"{backtest_days + WARMUP_DAYS - 1}b")
     dates = makeSchedule(start_date, end_date.strftime("%Y-%m-%d"), "1b", "china.sse")
     n_dates = len(dates)
-    n_assets = len(CODES)
+    n_assets = len(codes)
     rng = np.random.default_rng(20261123)
     asset_index = np.arange(n_assets)
     industries = np.tile(np.array(["Bank", "Auto", "Health"]), n_assets // 3)
@@ -82,7 +80,7 @@ def create_inputs(output: Path) -> pa.Table:
     research = pa.table(
         {
             "trade_date": trade_dates,
-            "code": np.tile(CODES, n_dates),
+            "code": np.tile(codes, n_dates),
             "close": close.reshape(-1),
             "raw_momentum": 0.4 * beta - 0.3 * size + rng.normal(size=n_dates * n_assets),
             "raw_value": -0.2 * beta + 0.5 * size + rng.normal(size=n_dates * n_assets),
@@ -185,25 +183,19 @@ def train_and_predict(output: Path) -> pa.Table:
         output / "features/processed.parquet",
         columns=["trade_date", "code", "dx"] + FEATURES,
     )
-    dates = sorted(pc.unique(processed["trade_date"]).to_pylist())
-    latest_date = dates[-1]
-    train = processed.filter(pc.not_equal(processed["trade_date"], latest_date))
-    latest = processed.filter(pc.equal(processed["trade_date"], latest_date)).sort_by("code")
-    model, _, _ = train_model(
-        latest_date.strftime("%Y-%m-%d"),
+    dates = pc.unique(processed["trade_date"]).sort()
+    # Every synthetic dx uses the next session, including the separate final draw.
+    last_end = advanceDateByCalendar("china.sse", dates[-1].as_py(), "1b")
+    ends = pa.concat_arrays([dates.slice(1), pa.array([last_end], type=dates.type)])
+    windows = pc.take(ends, pc.index_in(processed["trade_date"], value_set=dates))
+    panel = processed.append_column("label_end_date", windows)
+    result = run_walk_forward(
+        panel,
         LinearRegression(features=FEATURES, fit_intercept=True),
-        x_values=train,
-        y_values=column_values(train, "dx"),
+        trial_id="parquet-demo",
+        min_train_dates=len(dates) - 1,
     )
-    predictions, _ = predict_by_model(
-        latest_date.strftime("%Y-%m-%d"),
-        model,
-        x_values=latest,
-        codes=latest["code"].to_pylist(),
-    )
-    predictions = predictions.append_column(
-        "trade_date", pa.array([latest_date] * predictions.num_rows)
-    )
+    predictions = result["predictions"].select(["code", "prediction", "trade_date"])
     save(predictions, output, "model/predictions.parquet")
     return predictions
 
@@ -228,13 +220,20 @@ def run_file_backtest(output: Path) -> pa.Table:
             }
         )
         turn_over, executed = pipeline.execute(target)
+        executed = with_column(
+            executed, "trade_date", pa.repeat(section["trade_date"][0], executed.num_rows)
+        )
+        indices = pc.index_in(executed["code"], value_set=section["code"])
         executed_weights = column_values(executed, "weight")
-        portfolio_return = float(executed_weights @ column_values(section, "dx"))
+        realized = np.expm1(pc.take(section["dx"], indices).to_numpy())
+        portfolio_return = float(executed_weights @ np.where(executed_weights != 0, realized, 0.0))
+        if portfolio_return <= -1.0 or not np.isfinite(portfolio_return):
+            raise ValueError("Portfolio NAV must remain finite and positive")
         performance.append(
             pa.table(
                 {
                     "trade_date": [trade_date],
-                    "return": [portfolio_return],
+                    "return": [np.log1p(portfolio_return)],
                     "turn_over": [turn_over],
                     "leverage": [float(np.abs(executed_weights).sum())],
                 }
@@ -341,7 +340,7 @@ def analyze_results(output: Path) -> None:
     benchmark = column_values(executed, "benchmark_weight")
     settlement = simple_settle(
         weights,
-        column_values(executed, "dx"),
+        np.expm1(column_values(executed, "dx")),
         groups=executed["industry"].to_pylist(),
         benchmark=benchmark,
     )
@@ -353,7 +352,7 @@ def analyze_results(output: Path) -> None:
         {
             "trade_date": executed["trade_date"],
             "code": executed["code"],
-            "return": executed["dx"],
+            "return": np.expm1(column_values(executed, "dx")),
         }
     )
     risks = executed.select(["trade_date", "code", "BETA", "SIZE"])

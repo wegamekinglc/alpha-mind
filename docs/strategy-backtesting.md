@@ -81,6 +81,12 @@ returns, positions, diagnostics = strategy.run(setting, return_diagnostics=True)
 
 Join keys are `trade_date` and `code`. Missing benchmark weights are filled with zero, and an all-one `total` exposure column and a `benchmark` indicator column are generated. Results are stored in `strategy.total_data`, sorted by date and code.
 
+Factors, industry membership and risk exposures determine the candidate rows.
+Forward returns are left-joined for settlement. A missing return leaves
+the candidate eligible, even when every return for that date is missing.
+The strategy excludes `dx` and `label_end_date` from the inputs to prediction
+and portfolio construction.
+
 `prepare_backtest_models` calls `train_model` on each rebalancing date and
 obtains the training window through `DataMeta`. Use the
 [training cutoff](machine-learning.md#training-with-completed-return-labels)
@@ -103,7 +109,23 @@ the client.
 
 For ranked construction, call `er_portfolio_analysis` directly with `use_rank`. The strategy does not forward this parameter. Mean-variance and target-volatility methods use the factor risk model fetched through `DataMeta.risk_model`.
 
-`Strategy.run` accepts individual executors and `ExecutionPipeline`. It synchronizes current holdings and forwards each realized simple portfolio return to the executor's `update` method, allowing return-window executors such as `TargetVolExecutor` to update their state.
+`Strategy.run` accepts individual executors and `ExecutionPipeline`.
+
+### Return feedback
+
+The strategy updates current holdings immediately. It queues each simple
+portfolio return and the gross leverage that generated it. Before the next
+decision, it releases pending updates in decision order. The latest
+`label_end_date` among nonzero holdings must be strictly earlier than the
+decision date. For example, if two holdings finish on January 7 and 8,
+the first eligible daily decision is January 9. An all-cash decision has a
+known zero return on its decision date.
+
+When a data provider omits a held security's end date, the strategy logs a
+warning and defers that update and all subsequent updates. After the final
+decision it passes any remaining returns to the executor for bookkeeping.
+These updates cannot affect historical positions. To enable in-run volatility
+scaling, supply [actual return window end dates](databases.md#forward-return-window-end-dates).
 
 ### Turnover limits and solver failure
 
@@ -171,7 +193,14 @@ index returns with `horizon=map_freq(freq)` and `offset=1`. See
 
 ### positions
 
-Executed holdings for each rebalancing date, containing `weight`, `industry`, `er`, `code`, and `trade_date`, joined with `benchmark_weight` and `dx`.
+The strategy stamps executed holdings with the current decision date even
+when an executor keeps the previous weights. It matches `benchmark_weight`
+and `dx` by code. A retained holding outside the current candidates has a
+null benchmark weight and triggers a separate return query by code.
+
+A missing or nonfinite return for a nonzero holding raises `ValueError` with
+the decision date and code. A zero-weight row can have a null return without
+affecting portfolio performance.
 
 ### diagnostics
 

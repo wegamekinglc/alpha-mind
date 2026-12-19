@@ -7,6 +7,18 @@ from alphamind.data.arrow import column_values
 from alphamind.execution.targetvolexecutor import TargetVolExecutor
 
 
+def test_delayed_returns_use_the_leverage_at_the_time_of_the_bet():
+    target = pa.table({"code": ["A"], "weight": [1.0]})
+    executor = TargetVolExecutor(window=2, target_vol=0.01)
+    for weight in [0.5, 1.0, 2.0]:
+        executor.set_current(pa.table({"code": ["A"], "weight": [weight]}))
+    executor.update({"return": 0.01, "leverage": 0.5})
+    executor.update({"return": 0.03, "leverage": 1.0})
+    _, executed = executor.execute(target)
+    expected = 0.01 / np.std([0.01, 0.03], ddof=1) * 0.75
+    np.testing.assert_allclose(executed["weight"].to_numpy(), [expected])
+
+
 class TestTargetVolExecutor:
     def test_target_vol_executor(self):
         n = 100

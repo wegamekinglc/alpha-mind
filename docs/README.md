@@ -29,6 +29,8 @@ The [Notebook index](../notebooks/README.md) contains 27 executable topical exam
 ## Models and production workflows
 
 - [Machine learning and model persistence](machine-learning.md)
+- [Research validation and strategy comparisons](research-validation.md)
+- [Migrating research and backtest code](research-migration.md)
 - [Strategy backtesting](strategy-backtesting.md)
 - [Ranked backtesting with Parquet](parquet-backtesting.md)
 - [Benchmarks and scheduled jobs](benchmarks.md)

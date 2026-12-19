@@ -5,13 +5,16 @@ Created on 2017-8-23
 @author: cheng.li
 """
 
+import copy
 import re
+from dataclasses import replace
 
 import calc_flow as cf
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from alphamind.data.arrow import as_arrow, drop_nulls, empty_table
-from alphamind.formula.expressions import Expression
+from alphamind.formula.expressions import LAST, Expression
 
 
 def _quote_identifier(name):
@@ -42,6 +45,48 @@ def _compute_simple_shifts(table, group_name, expressions):
         + f' FROM input ORDER BY "trade_date", {_quote_identifier(group_name)}'
     )
     return cf.compute(table, lambda input_table: input_table.sql(query))
+
+
+def _stage_cross_sections(expressions, table, group_name, membership, dependencies):
+    # Each projection supports one grouping declaration. Nested kernels
+    # need physical columns for cross-sectional inputs.
+    staged = {}
+    grouping = None
+
+    def materialize(expr):
+        name = f"__alpha_history_{len(staged)}"
+        while name in table.column_names or name in dependencies:
+            name = "_" + name
+        staged[name] = expr
+        return LAST(name)
+
+    def stage(expr):
+        nonlocal grouping
+        if not isinstance(expr, Expression) or not expr.has_cross_section:
+            return expr
+        cross_section = expr.op.startswith("cs_")
+        if cross_section:
+            if grouping is not None and grouping != expr.args[-1]:
+                return materialize(expr)
+            grouping = expr.args[-1]
+        args = []
+        for arg in expr.args:
+            if (
+                (expr.is_time_series or cross_section)
+                and isinstance(arg, Expression)
+                and arg.has_cross_section
+            ):
+                args.append(materialize(arg))
+            else:
+                args.append(stage(arg))
+        return replace(expr, args=tuple(args))
+
+    expressions = [stage(expr) for expr in expressions]
+    if staged:
+        history = Transformer(staged).transform(group_name, table, membership=membership)
+        for name in history.column_names:
+            table = table.append_column(name, history[name])
+    return expressions, table, grouping
 
 
 def factor_translator(factor_pool):
@@ -79,6 +124,14 @@ def factor_translator(factor_pool):
 
 
 class Transformer:
+    _membership = None
+
+    def _with_membership(self, marker):
+        # Preserve the two-argument transform hook on existing subclasses.
+        scoped = copy.copy(self)
+        scoped._membership = marker
+        return scoped
+
     def __init__(self, expressions):
         expression_dict, expression_dependency = factor_translator(expressions)
         if expression_dict:
@@ -90,16 +143,27 @@ class Transformer:
             self.expressions = []
             self.dependency = []
 
-    def _group_fields(self):
-        return {
-            name
-            for expression in self.expressions
-            if isinstance(expression, Expression)
-            for name in expression.group_fields
-        }
+    @property
+    def has_cross_section(self):
+        return any(
+            isinstance(expr, Expression) and expr.has_cross_section for expr in self.expressions
+        )
 
-    def transform(self, group_name, data) -> pa.Table:
+    @property
+    def group_fields(self):
+        return sorted(
+            {
+                field
+                for expr in self.expressions
+                if isinstance(expr, Expression)
+                for field in expr.group_fields
+            }
+        )
+
+    def transform(self, group_name, data, *, membership=None) -> pa.Table:
         table = as_arrow(data)
+        if membership is None:
+            membership = self._membership
         if not self.names or table.num_rows == 0:
             return empty_table(self.names)
         requires_order = any(
@@ -112,8 +176,7 @@ class Transformer:
                 raise ValueError("Ordered factor expressions require a trade_date column")
             if group_name not in table.column_names:
                 raise ValueError(f"Ordered factor expressions require a {group_name} column")
-            grouping_names = self._group_fields()
-            required = {group_name, "trade_date"}.union(grouping_names)
+            required = {group_name, "trade_date"}.union(self.group_fields)
             table = drop_nulls(table, sorted(required), drop_nan=False)
             schema = pa.schema(
                 [
@@ -128,23 +191,27 @@ class Transformer:
             )
             table = pa.Table.from_arrays(table.columns, schema=schema)
             table = table.sort_by([("trade_date", "ascending"), (group_name, "ascending")])
-            inputs = table
-            if grouping_names:
-                # Calc Flow can emit cross-sections in partition order instead of entity order.
+            expressions, table, grouping = _stage_cross_sections(
+                self.expressions, table, group_name, membership, self.dependency
+            )
+            if grouping:
+                # Grouped results arrive in partition order. Restore the input
+                # order before attaching keys or combining with other outputs.
                 row_id = "__alpha_row_id"
                 reserved = set(table.column_names).union(self.dependency)
                 while row_id in reserved:
                     row_id = "_" + row_id
-                inputs = table.append_column(row_id, pa.array(range(table.num_rows), pa.int64()))
+                table = table.append_column(row_id, pc.cumulative_sum(pa.repeat(1, table.num_rows)))
             source = cf.table_input(
                 "input",
-                schema=inputs.schema,
+                schema=table.schema,
                 entity_by=(group_name,),
                 event_time="trade_date",
                 sequence_by=("trade_date",),
             )
         else:
             source = None
+            expressions = self.expressions
 
         temporary_names = [f"__alpha_factor_{index}" for index in range(len(self.names))]
         if set(temporary_names).intersection(table.column_names):
@@ -155,7 +222,7 @@ class Transformer:
         sql_compatible = all(
             re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) for name in table.column_names
         )
-        for temporary, expression in zip(temporary_names, self.expressions):
+        for temporary, expression in zip(temporary_names, expressions):
             if sql_compatible and _is_simple_shift(expression):
                 simple_shifts.append((temporary, expression))
             else:
@@ -170,7 +237,7 @@ class Transformer:
                 features = {}
                 for name, expression in remaining:
                     features[name] = (
-                        expression.bind(input_table)
+                        expression.bind(input_table, membership=membership)
                         if isinstance(expression, Expression)
                         else input_table[expression]
                     )
@@ -179,9 +246,9 @@ class Transformer:
             if source is None:
                 result = cf.compute(table, build)
             else:
-                result = build(source).collect(inputs)
-                if row_id is not None:
-                    result = result.sort_by([(row_id, "ascending")])
+                result = build(source).collect(table)
+            if row_id is not None:
+                result = result.sort_by(row_id)
             result_columns.update({name: result[name] for name in temporary})
 
         if simple_shifts:

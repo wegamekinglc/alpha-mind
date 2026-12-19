@@ -138,13 +138,13 @@ explained, exposure = risk_analysis(
 )
 ```
 
-Input tables must have identical row counts and asset ordering:
+Use matching row counts. Tables with both keys align to holdings by `trade_date` and `code`. Inputs without complete keys must follow the holdings order.
 
 - `net_weights`: `trade_date`, optional `code`, and `weight`.
 - `next_bar_returns`: the `return` column corresponding to holdings.
 - `risk_table`: every non-key column is treated as a risk factor.
 
-The regression runs independently for each date. The `explained` Arrow table retains the holdings' keys and contains `idiosyncratic` and one return-contribution column per risk factor. These contribution columns sum to `weight * return` for each row. The second Arrow table, `exposure`, contains the regression coefficients for each date multiplied by that date's first input row's weight. Use `aggregate_attribution(explained)` for portfolio return contributions.
+The regression runs independently for each date. The `explained` Arrow table retains the holdings' keys and contains `idiosyncratic` and one return-contribution column per risk factor. These contribution columns sum to `weight * return` for each row. The second Arrow table, `exposure`, now gives actual portfolio exposure to each factor, the sum of weight times loading over the date. Earlier versions used the first security's weight times a regression coefficient. Pass `return_factor_returns=True` to receive a third table of daily regression coefficients. For each factor, its exposure times its coefficient equals its aggregate return contribution. Use `aggregate_attribution(explained)` for portfolio return contributions.
 
 ## Portfolio performance attribution
 
@@ -154,7 +154,9 @@ from alphamind.analysis.perfanalysis import perf_attribution_by_pos
 attribution = perf_attribution_by_pos(active_positions, return_table, risk_exposure)
 ```
 
-This function aggregates `risk_analysis` by `trade_date`, with one row per trading day, and contribution columns sum to the portfolio's net return. Results can be saved directly as Parquet. When a security-level `explained` table already exists, use `aggregate_attribution(explained)` to aggregate it directly and avoid repeating risk decomposition.
+This function aggregates `risk_analysis` by `trade_date`, with one row per trading day, and contribution columns sum to the weighted input return before any separate trading fees. Results can be saved directly as Parquet. When a security-level `explained` table already exists, use `aggregate_attribution(explained)` to aggregate it directly and avoid repeating risk decomposition.
+
+Use [portfolio_report and return_report](research-validation.md#portfolio-accounting) for realized windows, trading fees, NAV and reconciliation to net returns.
 
 ## Basic backtest-result checks
 

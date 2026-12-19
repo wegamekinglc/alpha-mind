@@ -73,6 +73,25 @@ region_industry_rank = CSRank("momentum", groups=["region", "industry"])
 
 These grouping columns must be present in the input. Time-series and cross-sectional expressions also require `trade_date` and the entity column specified as the first argument to `transform`.
 
+For a changing universe, `fetch_factor_range` uses the members on each
+observation date for every cross-sectional operation. The order of nested
+operations matters when a security joins or re-enters the universe.
+
+- `CSRank(MA(2, "momentum"))` can use an earlier price or factor observation
+  from outside the universe to compute the average. Only current members
+  participate in the rank.
+- `MA(2, CSRank("momentum"))` needs two ranks. A nonmember has no rank on
+  that observation, so a two-row window containing it yields null.
+
+You can combine overall and industry ranks in one expression, such as
+`CSRank("momentum") - CSRank("momentum", groups="industry")`. The transformer
+aligns both results to the same date and entity order before subtraction.
+
+For a standalone Arrow panel, pass the name of a Boolean member column as
+`transformer.transform("code", panel, membership="is_member")`. This keeps
+the history rows in the result. Filter to members after attaching the ordered
+keys. Omitting `membership` includes all rows with valid grouping keys.
+
 ## Input ordering and output keys
 
 When any expression requires ordering, `Transformer` drops rows with null date, entity, or cross-sectional group keys and sorts the remaining rows by `trade_date` and entity before calculating. Use unique `(trade_date, code)` keys for a well-defined sequence. For this example, attach keys to the Arrow result with:

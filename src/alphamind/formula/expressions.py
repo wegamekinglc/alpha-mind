@@ -63,19 +63,32 @@ class Expression:
         return max(child_windows, default=1)
 
     @property
+    def is_time_series(self):
+        return self.op in ("shift", "mean", "std", "sum", "max", "min", "ema", "macd")
+
+    @property
     def requires_order(self):
         return (
             self.op.startswith("cs_")
-            or self.op in ("shift", "mean", "std", "sum", "max", "min", "ema", "macd")
+            or self.is_time_series
             or any(arg.requires_order for arg in self.args if isinstance(arg, Expression))
         )
 
-    def bind(self, table):
+    @property
+    def has_cross_section(self):
+        return self.op.startswith("cs_") or any(
+            arg.has_cross_section for arg in self.args if isinstance(arg, Expression)
+        )
+
+    def bind(self, table, *, membership=None):
         if self.op == "column":
             return table[self.args[0]]
         if self.op == "literal":
             return cf.lit(self.args[0])
-        bound = [arg.bind(table) if isinstance(arg, Expression) else arg for arg in self.args]
+        bound = [
+            arg.bind(table, membership=membership) if isinstance(arg, Expression) else arg
+            for arg in self.args
+        ]
         if self.op in ("add", "sub", "mul", "div", "pow", "neg"):
             if self.op == "neg":
                 return -bound[0]
@@ -109,6 +122,11 @@ class Expression:
                 bound[2], fast_span=self.args[0], slow_span=self.args[1], min_periods=self.args[1]
             )
         if self.op.startswith("cs_"):
+            # Apply membership after computing each input's lookback.
+            if membership is not None:
+                for index, arg in enumerate(self.args):
+                    if isinstance(arg, Expression):
+                        bound[index] = cf.row.where(table[membership], bound[index], None)
             groups = self.args[-1]
             group = cf.exact_time(
                 table["trade_date"], partition_by=tuple(table[name] for name in groups)

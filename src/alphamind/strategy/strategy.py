@@ -1,4 +1,6 @@
 import copy
+from collections import deque
+from inspect import signature
 from math import isfinite
 from numbers import Real
 from typing import Literal, Optional
@@ -10,10 +12,13 @@ import pyarrow.compute as pc
 from alphamind.analysis.factoranalysis import _er_portfolio_analysis, er_portfolio_analysis
 from alphamind.data.arrow import (
     align_values,
+    as_arrow,
     as_arrow_array,
     column_values,
     timestamp_scalar,
     to_numpy,
+    validate_unique_keys,
+    with_column,
 )
 from alphamind.data.calendar import advanceDateByCalendar, makeSchedule
 from alphamind.data.engines.sqlengine import SqlEngine, industry_styles, macro_styles, risk_styles
@@ -43,6 +48,24 @@ _DIAGNOSTICS_SCHEMA = pa.schema(
         pa.field("turn_over_precheck_failed", pa.bool_(), nullable=False),
     ]
 )
+
+
+def _fetch_returns(fetch, *args, **kwargs):
+    # An older data provider may supply returns without a known realization date.
+    try:
+        signature(fetch).bind(*args, include_label_end_date=True, **kwargs)
+    except (TypeError, ValueError):
+        pass
+    else:
+        kwargs["include_label_end_date"] = True
+    rows = as_arrow(fetch(*args, **kwargs))
+    if pa.types.is_null(rows["dx"].type):
+        rows = with_column(rows, "dx", pc.cast(rows["dx"], pa.float64()))
+    if "label_end_date" not in rows.column_names:
+        rows = rows.append_column(
+            "label_end_date", pa.nulls(rows.num_rows, type=pa.timestamp("us", tz="UTC"))
+        )
+    return rows
 
 
 def _rebalance_error(day, status, initial_status, solver_status):
@@ -155,17 +178,23 @@ class Strategy:
             risk_model=self.data_meta.risk_model,
             model_type="factor",
         )
-        returns = self.engine.fetch_dx_return_range(
-            self.universe, dates=self.dates, horizon=self.horizon, offset=1
+        returns = _fetch_returns(
+            self.engine.fetch_dx_return_range,
+            self.universe,
+            dates=self.dates,
+            horizon=self.horizon,
+            offset=1,
         )
+        validate_unique_keys(returns, ["trade_date", "code"], "Forward returns")
         total_data = factors.join(industries, keys=["trade_date", "code"], join_type="inner")
         total_data = total_data.join(benchmark, keys=["trade_date", "code"], join_type="left outer")
         weight_index = total_data.schema.get_field_index("weight")
         total_data = total_data.set_column(
             weight_index, "weight", pc.fill_null(total_data["weight"], 0.0)
         )
-        total_data = total_data.join(returns, keys=["trade_date", "code"], join_type="inner")
         total_data = total_data.join(risk_exposure, keys=["trade_date", "code"], join_type="inner")
+        validate_unique_keys(total_data, ["trade_date", "code"], "Decision data")
+        total_data = total_data.join(returns, keys=["trade_date", "code"], join_type="left outer")
         total_data = total_data.append_column(
             "benchmark", pc.cast(pc.greater(total_data["weight"], 0.0), pa.float64())
         )
@@ -198,6 +227,45 @@ class Strategy:
             futures = self.dask_client.map(worker, dates)
             self.alpha_models = dict(self.dask_client.gather(futures))
         alpha_logger.info("alpha models training finished ...")
+
+    def _settle(self, day, executed, prices):
+        """Match this decision's actual holdings to returns, including retained exits."""
+        validate_unique_keys(executed, ["code"], f"Holdings on {day.date()}")
+        codes = executed["code"]
+        weights = column_values(executed, "weight")
+        held = weights != 0.0
+        indices = pc.index_in(codes, value_set=prices["code"])
+        benchmark = pc.take(prices["weight"], indices)
+        outside = pc.and_(pc.is_null(indices), pa.array(held))
+        fetch = getattr(self.engine, "fetch_dx_return", None)
+        if pc.any(outside).as_py() and fetch is not None:
+            extra = _fetch_returns(
+                fetch,
+                day.strftime("%Y-%m-%d"),
+                codes.filter(outside).to_pylist(),
+                horizon=self.horizon,
+                offset=1,
+            )
+            validate_unique_keys(extra, ["code"], "Retained returns")
+            fields = ["code", "dx", "label_end_date"]
+            prices = pa.concat_tables(
+                [prices.select(fields), extra.select(fields)], promote_options="permissive"
+            )
+            indices = pc.index_in(codes, value_set=prices["code"])
+        dx = pc.take(prices["dx"], indices)
+        realized = dx.to_numpy(zero_copy_only=False)
+        invalid = np.flatnonzero(held & ~np.isfinite(realized))
+        if invalid.size:
+            code = codes[int(invalid[0])].as_py()
+            raise ValueError(f"Missing or invalid return on {day.date()} for held code {code!r}")
+        ends = pc.take(prices["label_end_date"], indices).filter(pa.array(held))
+        if pc.any(pc.less_equal(ends, day)).as_py():
+            raise ValueError(f"Invalid return window end on {day.date()}")
+        # An all-cash portfolio has a known zero return at the decision.
+        end = pc.max(ends, skip_nulls=False).as_py() if len(ends) else day
+        performance = weights[held] @ np.expm1(realized[held])
+        snapshot = executed.append_column("benchmark_weight", benchmark).append_column("dx", dx)
+        return snapshot, performance, end
 
     @staticmethod
     def _create_lu_bounds(running_setting, codes, benchmark_w):
@@ -242,9 +310,19 @@ class Strategy:
         previous_pos = None
         executor = copy.deepcopy(running_setting.executor)
         positions = []
+        pending = deque()
+        missing_end = False
         dates = sorted(pc.unique(self.total_data["trade_date"]).to_pylist())
         for ref_date in dates:
-            data = self.total_data.filter(pc.equal(self.total_data["trade_date"], ref_date))
+            # Release complete windows in decision order, never on their last price date.
+            while pending and pending[0][0] is not None and pending[0][0] < ref_date:
+                executor.update(data_dict=pending.popleft()[1])
+            prices = self.total_data.filter(pc.equal(self.total_data["trade_date"], ref_date))
+            if "label_end_date" not in prices.column_names:
+                prices = prices.append_column(
+                    "label_end_date", pa.nulls(prices.num_rows, type=prices["trade_date"].type)
+                )
+            data = prices.drop(["dx", "label_end_date"])
             model = self.alpha_models[ref_date]
             codes = data["code"]
             if previous_pos is None:
@@ -330,25 +408,30 @@ class Strategy:
                 )
             if return_diagnostics:
                 diagnostics.append(dict(rebalance, turn_over=turn_over))
-            executed_weights = column_values(executed_pos, "weight")
-            leverages.append(float(np.abs(executed_weights).sum()))
-            ret = executed_weights @ (np.exp(column_values(data, "dx")) - 1.0)
-            rets.append(np.log(1.0 + ret))
+            executed_pos = with_column(
+                executed_pos, "trade_date", pa.repeat(ref_date, executed_pos.num_rows)
+            )
+            snapshot, ret, end = self._settle(ref_date, executed_pos, prices)
+            if end is None and not missing_end:
+                alpha_logger.warning(
+                    "Missing label_end_date on %s. Deferring executor return updates until "
+                    "all remaining decisions are complete.",
+                    ref_date.date(),
+                )
+                missing_end = True
+            leverages.append(float(np.abs(column_values(executed_pos, "weight")).sum()))
+            rets.append(np.log1p(ret))
             if not isinstance(executor, ExecutionPipeline):
                 executor.set_current(executed_pos)
-            executor.update(data_dict={"return": ret})
+            pending.append((end, {"return": ret, "leverage": leverages[-1]}))
             turn_overs.append(turn_over)
-            positions.append(executed_pos)
+            positions.append(snapshot)
             previous_pos = executed_pos
 
+        # Complete the executor lifecycle only after all historical decisions are frozen.
+        for _, update in pending:
+            executor.update(data_dict=update)
         positions = pa.concat_tables(positions, promote_options="permissive")
-        benchmark_data = self.total_data.select(["trade_date", "code", "weight", "dx"])
-        benchmark_data = benchmark_data.rename_columns(
-            ["trade_date", "code", "benchmark_weight", "dx"]
-        )
-        positions = positions.join(
-            benchmark_data, keys=["trade_date", "code"], join_type="left outer"
-        )
         next_date = advanceDateByCalendar("china.sse", dates[-1], self.freq)
         output_dates = dates + [next_date]
         benchmark_returns = align_values(

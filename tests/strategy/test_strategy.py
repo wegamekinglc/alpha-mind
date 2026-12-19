@@ -11,6 +11,7 @@ from alphamind.data.engines.universe import Universe
 from alphamind.exceptions.exceptions import PortfolioBuilderException
 from alphamind.execution.pipeline import ExecutionPipeline
 from alphamind.execution.targetvolexecutor import TargetVolExecutor
+from alphamind.execution.thresholdexecutor import ThresholdExecutor
 from alphamind.model.composer import DataMeta
 from alphamind.strategy.strategy import RunningSetting, Strategy
 
@@ -154,6 +155,161 @@ def test_strategy_updates_executor_lifecycle(strategy, use_pipeline):
     np.testing.assert_allclose(
         target_vol.returns, np.expm1(returns["returns"].to_numpy(zero_copy_only=False)[1:])
     )
+
+
+def test_returns_do_not_filter_decisions(strategy, monkeypatch):
+    returns = strategy.engine.fetch_dx_return_range(None, None, 0, 1)
+    monkeypatch.setattr(
+        strategy.engine, "fetch_dx_return_range", lambda *args, **kwargs: returns.slice(1)
+    )
+    strategy.prepare_backtest_data()
+    assert strategy.total_data["code"].to_pylist() == CODES * 2
+    with pytest.raises(ValueError, match="2026-01-05.*A"):
+        strategy.run(RunningSetting(bounds={}))
+
+    decisions = []
+
+    def only_b(er, **options):
+        decisions.append(er)
+        return pa.table({"weight": [0.0, 1.0]}), None
+
+    monkeypatch.setattr(strategy_module, "er_portfolio_analysis", only_b)
+    perf, pos = strategy.run(RunningSetting(bounds={}))
+    np.testing.assert_allclose(decisions, [[0.1, 0.2], [0.3, 0.4]])
+    np.testing.assert_allclose(np.expm1(perf["returns"].to_numpy()), [0.0, 0.02, -0.01])
+    assert pos.num_rows == 4
+
+
+def test_all_cash_day_needs_no_prices_and_does_not_block_updates(strategy, monkeypatch):
+    returns = strategy.engine.fetch_dx_return_range(None, None, 0, 1)
+    monkeypatch.setattr(
+        strategy.engine, "fetch_dx_return_range", lambda *args, **kwargs: returns.slice(2)
+    )
+    setting = RunningSetting(bounds={})
+    executor = setting.executor = VisibleTargetVol(window=2)
+    observed = []
+
+    def choose_weights(er, **options):
+        observed.append(list(executor.returns))
+        weights = [0.0, 0.0] if len(observed) == 1 else [0.0, 1.0]
+        return pa.table({"weight": weights}), None
+
+    monkeypatch.setattr(strategy_module, "er_portfolio_analysis", choose_weights)
+    perf, pos = strategy.run(setting)
+    assert observed == [[], [0.0]]
+    assert pos["dx"].null_count == 2
+    np.testing.assert_allclose(np.expm1(perf["returns"].to_numpy()), [0.0, 0.0, -0.01])
+
+
+def test_return_window_uses_latest_held_observation(strategy):
+    day = timestamp_scalar(DATES[0]).as_py()
+    early = day + dt.timedelta(days=2)
+    late = day + dt.timedelta(days=4)
+    prices = pa.table(
+        {
+            "code": ["A", "B", "C"],
+            "dx": np.log1p([0.01, 0.05, 0.02]),
+            "weight": [0.2, 0.3, 0.5],
+            "label_end_date": [early, late, None],
+        }
+    )
+    executed = pa.table({"code": ["B", "C", "A"], "weight": [0.75, 0.0, 0.25]})
+    snapshot, ret, end = strategy._settle(day, executed, prices)
+    assert end == late
+    assert ret == pytest.approx(0.04)
+    assert snapshot["benchmark_weight"].to_pylist() == [0.3, 0.5, 0.2]
+    with pytest.raises(ValueError, match="Invalid return window end"):
+        strategy._settle(early, executed, prices)
+
+
+def test_missing_return_for_whole_date_reports_held_code(strategy, monkeypatch):
+    monkeypatch.setattr(
+        strategy.engine,
+        "fetch_dx_return_range",
+        lambda *args, **kwargs: with_dates({"dx": [None] * 4}),
+    )
+    with pytest.raises(ValueError, match="2026-01-05.*A"):
+        strategy.run(RunningSetting(bounds={}))
+
+
+def test_duplicate_executed_codes_cannot_double_count_returns(strategy):
+    strategy.prepare_backtest_data()
+    day = timestamp_scalar(DATES[0]).as_py()
+    executed = pa.table({"code": ["A", "A"], "weight": [0.5, 0.5]})
+    with pytest.raises(ValueError, match="duplicate key.*A"):
+        strategy._settle(day, executed, strategy.total_data.slice(0, 2))
+
+
+@pytest.mark.parametrize("with_price", [True, False])
+def test_retained_holdings_settle_by_code_on_current_date(monkeypatch, with_price):
+    strategy, days = configured_strategy(
+        monkeypatch, ["AB", "BC"], [0.5] * 4, [1.0] * 4, scores=[3.0, 1.0, 1.0, 3.0]
+    )
+    strategy.total_data = strategy.total_data.set_column(
+        strategy.total_data.schema.get_field_index("dx"),
+        "dx",
+        pa.array(np.log1p([0.01, 0.02, 0.04, 0.12])),
+    )
+    if with_price:
+
+        def fetch(ref_date, codes, **kwargs):
+            assert list(codes) == ["A"]
+            return pa.table({"code": ["A"], "dx": [np.log1p(0.08)]})
+
+        strategy.engine = SimpleNamespace(fetch_dx_return=fetch)
+    setting = RunningSetting(bounds={}, rebalance_method="long_short")
+    setting.executor = ThresholdExecutor(3.0, is_relative=False)
+    if not with_price:
+        with pytest.raises(ValueError, match="2026-01-06.*A"):
+            strategy.run(setting)
+        return
+    perf, pos = strategy.run(setting)
+    assert perf["turn_over"][2].as_py() == 0.0
+    assert np.expm1(perf["returns"][2].as_py()) == pytest.approx(0.07)
+    for day in days:
+        assert current_weights(pos, day) == pytest.approx({"A": 0.75, "B": 0.25})
+    assert pos.num_rows == 4
+    assert pos.sort_by([("trade_date", "ascending"), ("code", "ascending")])["dx"][
+        2
+    ].as_py() == pytest.approx(np.log1p(0.08))
+
+
+@pytest.mark.parametrize("pipeline", [False, True])
+@pytest.mark.parametrize("jan8", [0.03, 0.05])
+def test_target_vol_only_uses_completed_windows(strategy, pipeline, jan8):
+    days = [timestamp_scalar(dt.date(2026, 1, day)).as_py() for day in range(5, 10)]
+    keys = {"trade_date": days, "code": ["A"] * 5}
+
+    class CalendarEngine(FakeEngine):
+        def fetch_factor_range(self, *args, **kwargs):
+            return pa.table({**keys, "x": [1.0] * 5})
+
+        def fetch_industry_matrix_range(self, *args, **kwargs):
+            return pa.table({**keys, "industry_name": ["I"] * 5})
+
+        def fetch_benchmark_range(self, *args, **kwargs):
+            return pa.table({**keys, "weight": [1.0] * 5})
+
+        def fetch_risk_model_range(self, *args, **kwargs):
+            profiles = {t: SimpleNamespace(get_risk_profile=lambda codes: {}) for t in days}
+            return profiles, None, pa.table({**keys, "BETA": [1.0] * 5})
+
+        def fetch_dx_return_range(self, *args, include_label_end_date=False, **kwargs):
+            result = pa.table({**keys, "dx": np.log1p([0.01, jan8, 0.02, 0.03, 0.04])})
+            if include_label_end_date:
+                ends = [day + dt.timedelta(days=2) for day in days]
+                return result.append_column("label_end_date", pa.array(ends))
+            return result
+
+    strategy.engine = CalendarEngine()
+    strategy.dates = [day.date().isoformat() for day in days]
+    executor = TargetVolExecutor(window=2, target_vol=0.01)
+    setting = RunningSetting(bounds={})
+    setting.executor = ExecutionPipeline([executor]) if pipeline else executor
+    _, positions = strategy.run(setting)
+    weights = positions.sort_by("trade_date")["weight"].to_numpy()
+    np.testing.assert_allclose(weights[:4], 1.0)
+    assert weights[-1] == pytest.approx(0.01 / np.std([0.01, jan8], ddof=1))
 
 
 def test_create_lower_and_upper_bounds():

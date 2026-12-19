@@ -31,6 +31,7 @@ from alphamind.data.engines.sqlengine import SqlEngine, total_risk_factors
 from alphamind.data.engines.universe import Universe
 from alphamind.data.processing import factor_processing
 from alphamind.data.transformer import Transformer
+from alphamind.model.validation import _holdout
 from alphamind.utilities import alpha_logger, map_freq
 
 
@@ -85,34 +86,45 @@ def _median_fill(table, columns):
 
 
 def _merge_df(engine, names, factor_df, target_df, universe, dates, risk_model, neutralized_risk):
+    keys = ["trade_date", "code"]
     risk_df = engine.fetch_risk_model_range(universe, dates=dates, risk_model=risk_model)[1]
-    used_risks = sorted(set(total_risk_factors).difference(names))
-    risk_df = drop_nulls(risk_df.select(["trade_date", "code"] + used_risks))
-    target_df = drop_nulls(target_df.join(risk_df, keys=["trade_date", "code"], join_type="inner"))
-    if neutralized_risk:
-        train_x = factor_df.join(risk_df, keys=["trade_date", "code"], join_type="inner")
-        train_y = target_df
-    else:
-        train_x = factor_df
-        train_y = target_df
-    order = [("trade_date", "ascending"), ("code", "ascending")]
-    train_x = train_x.sort_by(order)
-    train_y = train_y.sort_by(order)
-    target_df = target_df.sort_by(order)
-    risk_exp = to_numpy(train_x, neutralized_risk, dtype=float) if neutralized_risk else None
-    x_values = to_numpy(train_x, names, dtype=float)
-    y_values = to_numpy(train_y, ["dx"], dtype=float)
-    codes = column_values(train_x, "code")
+    risk_names = list(neutralized_risk) if neutralized_risk is not None else []
+    used_risks = sorted(set(total_risk_factors).difference(names).union(risk_names))
+    risk_df = drop_nulls(risk_df.select(keys + used_risks))
+    for source, table in (("Factors", factor_df), ("Labels", target_df), ("Risk", risk_df)):
+        validate_unique_keys(table, keys, source)
+    # Factor aliases may also be requested risk columns. Keep them separate until extraction.
+    prefix = "__factor_"
+    while any(name.startswith(prefix) for name in used_risks):
+        prefix = "_" + prefix
+    aliases = {name: f"{prefix}{index}" for index, name in enumerate(names)}
+    factor_df = factor_df.rename_columns(
+        [aliases.get(name, name) for name in factor_df.column_names]
+    )
+    # Keep one row order for all numerical inputs, even if a risk record is missing.
+    rows = (
+        target_df.join(risk_df, keys=keys, join_type="inner")
+        .join(factor_df, keys=keys, join_type="inner")
+        .sort_by([(key, "ascending") for key in keys])
+    )
+    factor_names = list(aliases.values())
+    risk_exp = to_numpy(rows, risk_names, dtype=float) if risk_names else None
+    x_values = to_numpy(rows, factor_names, dtype=float)
+    y_values = to_numpy(rows, ["dx"], dtype=float)
+    codes = column_values(rows, "code")
     date_label = pc.cast(
-        pc.cast(train_x["trade_date"], pa.timestamp("us", tz="UTC")), pa.int64()
+        pc.cast(rows["trade_date"], pa.timestamp("us", tz="UTC")), pa.int64()
     ).to_numpy(zero_copy_only=False)
     dates = np.unique(date_label)
-    return target_df, dates, date_label, risk_exp, x_values, y_values, train_x, train_y, codes
+    return rows.drop(factor_names), dates, date_label, risk_exp, x_values, y_values, codes
 
 
 def _fit_target(engine, universe, dates, fit_target, horizon, frequency):
     if fit_target is None:
-        return engine.fetch_dx_return_range(universe, dates=dates, horizon=horizon)
+        target = engine.fetch_dx_return_range(universe, dates=dates, horizon=horizon)
+        if pa.types.is_null(target["dx"].type):
+            target = with_column(target, "dx", pc.cast(target["dx"], pa.float64()))
+        return target
     one_more = advanceDateByCalendar("china.sse", dates[-1], frequency).strftime("%Y-%m-%d")
     target = engine.fetch_factor_range_forward(
         universe, factors=fit_target, dates=list(dates) + [one_more]
@@ -134,6 +146,8 @@ def prepare_data(
     benchmark: int,
     warm_start: int = 0,
     fit_target: Union[Transformer, object] = None,
+    *,
+    include_unlabeled: bool = False,
 ):
     if warm_start > 0:
         period = Period(frequency)
@@ -157,10 +171,13 @@ def prepare_data(
     industry_df = engine.fetch_industry_range(universe, dates=dates)
     benchmark_df = engine.fetch_benchmark_range(benchmark, dates=dates)
     keys = ["trade_date", "code"]
-    data = drop_nulls(factor_df.join(target_df, keys=keys, join_type="inner"))
+    data = drop_nulls(factor_df)
     data = data.join(benchmark_df, keys=keys, join_type="left outer")
     data = with_column(data, "weight", pc.fill_null(data["weight"], 0.0))
     data = drop_nulls(data.join(industry_df, keys=keys, join_type="inner"))
+    data = data.join(target_df, keys=keys, join_type="left outer")
+    if not include_unlabeled:
+        data = drop_nulls(data)
     return (
         dates,
         data.select(keys + ["dx"]),
@@ -183,6 +200,9 @@ def batch_processing(
     train_x_buckets, train_y_buckets, train_risk_buckets = {}, {}, {}
     predict_x_buckets, predict_y_buckets, predict_risk_buckets = {}, {}, {}
     predict_codes_bucket = {}
+    finite_labels = np.isfinite(y_values)
+    if finite_labels.ndim > 1:
+        finite_labels = finite_labels.all(axis=1)
     for index, start in enumerate(groups[:-batch]):
         end = groups[index + batch]
         left = bisect.bisect_left(group_label, start)
@@ -190,6 +210,13 @@ def batch_processing(
         raw_x = x_values[left:right]
         raw_y = y_values[left:right]
         risks = risk_exp[left:right] if risk_exp is not None else None
+        usable = finite_labels[left:right]
+        if not usable.any():
+            raise ValueError(f"No eligible training labels before {end}")
+        if not usable.all():
+            raw_x, raw_y = raw_x[usable], raw_y[usable]
+            if risks is not None:
+                risks = risks[usable]
         train_x_buckets[end] = from_numpy(
             factor_processing(
                 raw_x, pre_process=pre_process, risk_factors=risks, post_process=post_process
@@ -216,11 +243,21 @@ def batch_processing(
             predict_risk_buckets[end] = risks[inner_left:inner_right]
         predict_codes_bucket[end] = sub_codes[inner_left:inner_right]
         raw_y = y_values[left:right]
-        if len(raw_y) > 0:
+        valid = finite_labels[left:right]
+        if valid.all():
             processed_y = factor_processing(
                 raw_y, pre_process=pre_process, risk_factors=risks, post_process=post_process
             )
-            predict_y_buckets[end] = processed_y[inner_left:inner_right]
+        else:
+            processed_y = np.full_like(raw_y, np.nan, dtype=float)
+            if valid.any():
+                processed_y[valid] = factor_processing(
+                    raw_y[valid],
+                    pre_process=pre_process,
+                    risk_factors=risks[valid] if risks is not None else None,
+                    post_process=post_process,
+                )
+        predict_y_buckets[end] = processed_y[inner_left:inner_right]
     return (
         train_x_buckets,
         train_y_buckets,
@@ -259,8 +296,9 @@ def fetch_data_package(
         benchmark,
         warm_start + batch,
         fit_target=fit_target,
+        include_unlabeled=True,
     )
-    target_df, dates, date_label, risk_exp, x_values, y_values, train_x, _, codes = _merge_df(
+    target_df, dates, date_label, risk_exp, x_values, y_values, codes = _merge_df(
         engine,
         transformer.names,
         factor_df,
@@ -270,11 +308,10 @@ def fetch_data_package(
         risk_model,
         neutralized_risk,
     )
-    for name in ("weight", "industry", "industry_code"):
-        target_df = with_column(target_df, name, train_x[name])
-    if neutralized_risk:
-        for index, name in enumerate(neutralized_risk):
-            target_df = with_column(target_df, name, risk_exp[:, index])
+    metadata = ["weight", "industry", "industry_code"]
+    target_df = target_df.select(
+        [name for name in target_df.column_names if name not in metadata] + metadata
+    )
     buckets = batch_processing(
         transformer.names,
         x_values,
@@ -408,7 +445,30 @@ def _available_labels(factors, targets, ref, ref_date):
         labels.num_rows - known.num_rows,
         known.num_rows - eligible.num_rows,
     )
-    return eligible.drop(["label_end_date"])
+    return eligible
+
+
+def _training_result(names, index, x, y, risks, pre_process, post_process, validation_size):
+    def prepare(selection):
+        options = dict(
+            pre_process=pre_process,
+            post_process=post_process,
+            risk_factors=risks[selection] if risks is not None else None,
+        )
+        result = {
+            "x": from_numpy(factor_processing(x[selection], **options), names),
+            "y": factor_processing(y[selection], **options),
+            "code": column_values(index, "code")[selection],
+        }
+        if validation_size:
+            result["index"] = index.take(selection)
+        return result
+
+    if validation_size:
+        # Preprocessing may estimate statistics from the entire input window.
+        train, valid = _holdout(index, validation_size)
+        return {"x_names": names, "train": prepare(train), "validation": prepare(valid)}
+    return {"x_names": names, "train": prepare(slice(None))}
 
 
 def _prior_session_training(
@@ -423,6 +483,7 @@ def _prior_session_training(
     neutralized_risk,
     pre_process,
     post_process,
+    validation_size,
 ):
     decision = timestamp_scalar(ref_date).as_py().date()
     ref = timestamp_scalar(decision)
@@ -479,9 +540,14 @@ def _prior_session_training(
     label_column = "dx"
     while label_column in names:
         label_column = "_" + label_column
+    end_column = "label_end_date"
+    while end_column in names:
+        end_column = "_" + end_column
     rows = (
         factors.join(risks.rename_columns(keys + exposure_columns), keys=keys, join_type="inner")
-        .join(labels.rename_columns(keys + [label_column]), keys=keys, join_type="inner")
+        .join(
+            labels.rename_columns(keys + [label_column, end_column]), keys=keys, join_type="inner"
+        )
         .sort_by([(key, "ascending") for key in keys])
     )
     x_values = to_numpy(rows, names, dtype=float)
@@ -492,17 +558,17 @@ def _prior_session_training(
 
     neutralized_columns = [risk_columns.index(name) for name in risk_names]
     risk_exp = risk_values[usable][:, neutralized_columns] if risk_names else None
-    processing = dict(pre_process=pre_process, risk_factors=risk_exp, post_process=post_process)
-    return {
-        "x_names": names,
-        "train": {
-            "x": from_numpy(factor_processing(x_values[usable], **processing), names),
-            "y": factor_processing(
-                to_numpy(rows, [label_column], dtype=float)[usable], **processing
-            ),
-            "code": column_values(rows, "code")[usable],
-        },
-    }
+    index = rows.select(keys + [end_column]).rename_columns(keys + ["label_end_date"])
+    return _training_result(
+        names,
+        index.filter(pa.array(usable)),
+        x_values[usable],
+        to_numpy(rows, [label_column], dtype=float)[usable],
+        risk_exp,
+        pre_process,
+        post_process,
+        validation_size,
+    )
 
 
 def fetch_train_phase(
@@ -520,6 +586,7 @@ def fetch_train_phase(
     fit_target=None,
     *,
     label_cutoff: Optional[Literal["prior_session"]] = None,
+    validation_size=None,
 ) -> dict:
     _validate_label_cutoff(label_cutoff, batch)
     if label_cutoff is not None and fit_target is not None:
@@ -542,6 +609,7 @@ def fetch_train_phase(
             neutralized_risk,
             pre_process,
             post_process,
+            validation_size,
         )
     factor_df, target_df, date_strings = _training_window(
         engine, transformer, ref_date, frequency, universe, batch, warm_start, fit_target
@@ -550,7 +618,7 @@ def fetch_train_phase(
     data = drop_nulls(factor_df.join(target_df, keys=keys, join_type="inner"))
     target = data.select(keys + ["dx"])
     factors = data.select(keys + transformer.names)
-    target, dates, date_label, risk_exp, x_values, y_values, _, _, codes = _merge_df(
+    rows, dates, date_label, risk_exp, x_values, y_values, _ = _merge_df(
         engine,
         transformer.names,
         factors,
@@ -560,6 +628,8 @@ def fetch_train_phase(
         risk_model,
         neutralized_risk,
     )
+    if not len(dates):
+        raise ValueError(f"No previous data for training for the date {ref_date}")
     ref_timestamp = timestamp_scalar(ref_date).value
     if dates[-1] == ref_timestamp:
         if len(dates) < 2:
@@ -571,20 +641,16 @@ def fetch_train_phase(
         start = dates[-batch] if batch <= len(dates) else dates[0]
     index = (date_label >= start) & (date_label <= end)
     risks = risk_exp[index] if risk_exp is not None else None
-    processed_x = factor_processing(
-        x_values[index], pre_process=pre_process, risk_factors=risks, post_process=post_process
+    return _training_result(
+        transformer.names,
+        rows.select(keys).filter(pa.array(index)),
+        x_values[index],
+        y_values[index],
+        risks,
+        pre_process,
+        post_process,
+        validation_size,
     )
-    processed_y = factor_processing(
-        y_values[index], pre_process=pre_process, risk_factors=risks, post_process=post_process
-    )
-    return {
-        "x_names": transformer.names,
-        "train": {
-            "x": from_numpy(processed_x, transformer.names),
-            "y": processed_y,
-            "code": codes[index],
-        },
-    }
 
 
 def fetch_predict_phase(

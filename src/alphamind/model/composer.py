@@ -139,6 +139,7 @@ class DataMeta(object):
             self.warm_start,
             fit_target=alpha_model.fit_target,
             label_cutoff=self.label_cutoff,
+            validation_size=getattr(alpha_model, "eval_sample", None),
         )
 
     def fetch_predict_data(self, ref_date: str, alpha_model: ModelBase):
@@ -165,15 +166,49 @@ def train_model(
     data_meta: DataMeta = None,
     x_values: pa.Table = None,
     y_values: pa.Table = None,
+    *,
+    sample_weight=None,
+    eval_set=None,
+    eval_sample_weight=None,
 ):
     base_model = copy.deepcopy(alpha_model)
+    options = {
+        name: value
+        for name, value in (
+            ("sample_weight", sample_weight),
+            ("eval_set", eval_set),
+            ("eval_sample_weight", eval_sample_weight),
+        )
+        if value is not None
+    }
+    if options and isinstance(alpha_model, ConstLinearModel):
+        raise ValueError("Fixed weights do not support fit options")
 
     if not isinstance(alpha_model, ConstLinearModel):
+        training_input = x_values
         if x_values is None:
+            if options:
+                raise ValueError("Explicit weights and validation require explicit x_values")
             train_data = data_meta.fetch_train_data(ref_date, alpha_model)
             x_values = train_data["train"]["x"]
             y_values = train_data["train"]["y"]
-        base_model.fit(x_values, y_values)
+            training_input = x_values
+            if "validation" in train_data:
+
+                def dated(part):
+                    table = part["x"]
+                    for name in ("trade_date", "label_end_date"):
+                        if name in part["index"].column_names:
+                            table = table.append_column(name, part["index"][name])
+                    return table
+
+                validation = train_data["validation"]
+                training_input = dated(train_data["train"])
+                options["eval_set"] = (dated(validation), validation["y"])
+                base_model.eval_sample = None
+        base_model.fit(training_input, y_values, **options)
+        if "eval_set" in options and hasattr(alpha_model, "eval_sample"):
+            base_model.eval_sample = alpha_model.eval_sample
     return base_model, x_values, y_values
 
 

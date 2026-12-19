@@ -251,6 +251,102 @@ def test_train_phase_drops_null_rows_without_changing_code_alignment():
     np.testing.assert_allclose(result["y"], [[0.01], [0.04]])
 
 
+def test_legacy_training_aligns_risk_before_neutralization():
+    class Shuffled(ArrowEngine):
+        def fetch_factor_range(self, *args, **kwargs):
+            return super().fetch_factor_range(*args, **kwargs).take([1, 0, 2, 3])
+
+        def fetch_risk_model_range(self, *args, **kwargs):
+            _, risk = super().fetch_risk_model_range(*args, **kwargs)
+            return None, risk.set_column(
+                risk.schema.get_field_index("BETA"), "BETA", pa.array([1.0, 3.0, 2.0, 4.0])
+            )
+
+    train = fetch_train_phase(
+        Shuffled(), ["x"], "2026-01-06", "1b", Universe("hs300"), neutralized_risk=["BETA"]
+    )["train"]
+    assert train["code"].tolist() == ["000001", "000002"]
+    np.testing.assert_allclose(train["x"]["x"].to_numpy(), 0.0, atol=1e-12)
+
+
+def test_legacy_training_does_not_drop_only_label_for_missing_risk():
+    class Incomplete(ArrowEngine):
+        def fetch_risk_model_range(self, *args, **kwargs):
+            _, risk = super().fetch_risk_model_range(*args, **kwargs)
+            return None, risk.slice(1)
+
+    train = fetch_train_phase(Incomplete(), ["x"], "2026-01-06", "1b", Universe("hs300"))["train"]
+    assert train["code"].tolist() == ["000002"]
+    assert train["x"]["x"].to_pylist() == [3.0]
+    np.testing.assert_allclose(train["y"], [[0.02]])
+
+
+def test_training_aliases_are_distinct_from_neutralization_columns():
+    class Aliased(ArrowEngine):
+        def fetch_factor_range(self, *args, **kwargs):
+            return pa.table({**self.keys, "BETA": [2.0, 3.0] * 2, "BETA__factor": [4.0, 5.0] * 2})
+
+        def fetch_risk_model_range(self, *args, **kwargs):
+            _, risk = super().fetch_risk_model_range(*args, **kwargs)
+            return None, risk.set_column(
+                risk.schema.get_field_index("BETA"), "BETA", pa.array([1.0, 0.0] * 2)
+            )
+
+    train = fetch_train_phase(
+        Aliased(),
+        ["BETA", "BETA__factor"],
+        "2026-01-06",
+        "1b",
+        Universe("hs300"),
+        neutralized_risk=["BETA"],
+    )["train"]
+    assert train["x"].to_pydict() == {"BETA": [0.0, 3.0], "BETA__factor": [0.0, 5.0]}
+
+
+def test_data_package_keeps_candidates_without_forward_labels():
+    class Incomplete(ArrowEngine):
+        def fetch_dx_return_range(self, *args, **kwargs):
+            return super().fetch_dx_return_range(*args, **kwargs).take([1, 2])
+
+    package = fetch_data_package(
+        Incomplete(), ["x"], "2026-01-06", "2026-01-06", "1b", Universe("hs300"), 300
+    )
+    date = Incomplete().dates[-1]
+    assert package["predict"]["code"][date].tolist() == ["000001", "000002"]
+    assert package["predict"]["x"][date]["x"].to_pylist() == [2.0, 4.0]
+    np.testing.assert_allclose(package["predict"]["y"][date].ravel(), [0.03, np.nan])
+    assert package["train"]["x"][date]["x"].to_pylist() == [3.0]
+    assert package["train"]["y"][date].ravel().tolist() == [0.02]
+    assert package["settlement"]["dx"].to_pylist() == [0.03, None]
+
+
+def test_entire_prediction_date_can_lack_returns():
+    class NoLabels(ArrowEngine):
+        def fetch_dx_return_range(self, *args, **kwargs):
+            return super().fetch_dx_return_range(*args, **kwargs).slice(0, 2)
+
+    args = (NoLabels(), ["x"], "2026-01-05", "2026-01-06", "1b", Universe("hs300"), 300)
+    assert prepare_data(*args)[1].num_rows == 2
+    assert prepare_data(*args, include_unlabeled=True)[1]["dx"].null_count == 2
+    package = fetch_data_package(*args)
+    date = args[0].dates[-1]
+    assert package["predict"]["code"][date].tolist() == ["000001", "000002"]
+    assert np.isnan(package["predict"]["y"][date]).all()
+
+
+def test_untyped_null_labels_are_preserved_until_the_training_window():
+    class Missing(ArrowEngine):
+        def fetch_dx_return_range(self, *args, **kwargs):
+            return pa.table({**self.keys, "dx": [None] * 4})
+
+    args = (Missing(), ["x"], "2026-01-05", "2026-01-06", "1b", Universe("hs300"), 300)
+    labels = prepare_data(*args, include_unlabeled=True)[1]
+    assert labels["dx"].type == pa.float64()
+    assert labels["dx"].null_count == 4
+    with pytest.raises(ValueError, match="No eligible training labels"):
+        fetch_data_package(*args)
+
+
 def test_train_phase_rejects_a_window_without_previous_data():
     class ReferenceOnlyEngine(TimestampUnitEngine):
         def __init__(self):
@@ -562,3 +658,43 @@ def test_label_cutoff_rejects_non_midnight_end_date(day):
     engine.labels = engine.labels.set_column(3, "label_end_date", pa.array(end_dates))
     with pytest.raises(ValueError, match="Malformed label_end_date.*2026-01-08"):
         engine.train()
+
+
+def test_sql_early_stopping_separates_preprocessing_and_mature_training(monkeypatch):
+    from alphamind.api import DataMeta, XGBTrainer, train_model
+
+    engine = LabelEngine()
+    dates = [dt.datetime(2026, 1, d, tzinfo=dt.timezone.utc) for d in (5, 6, 7, 8)]
+    keys = {"trade_date": [d for d in dates for _ in range(2)], "code": list("AB") * 4}
+    engine.factors = pa.table({**keys, "x": [1.0, 2.0, 3.0, 4.0, 51.0, 52.0, 71.0, 72.0]})
+    engine.labels = pa.table(
+        {
+            **keys,
+            "dx": [1.0, 2.0] * 4,
+            "label_end_date": [d + dt.timedelta(days=1) for d in keys["trade_date"]],
+        }
+    )
+    engine.risks = pa.table({**keys, **{name: [0.0] * 8 for name in total_risk_factors}})
+    monkeypatch.setattr("alphamind.model.composer.SqlEngine", lambda url: engine)
+    inputs = []
+
+    def process(values, groups):
+        inputs.append(values[:, 0].tolist())
+        return values
+
+    meta = DataMeta(
+        "1b", Universe("hs300"), batch=5, label_cutoff="prior_session", pre_process=[process]
+    )
+    model = XGBTrainer(
+        features=["x"],
+        objective="reg:squarederror",
+        eval_sample=0.25,
+        early_stopping_rounds=2,
+        n_estimators=3,
+    )
+    fitted, x, y = train_model("2026-01-12", model, meta)
+    assert x["x"].to_pylist() == [1.0, 2.0, 3.0, 4.0]
+    assert y.shape == (4, 1)
+    assert inputs == [[1.0, 2.0, 3.0, 4.0], [1.0, 2.0, 1.0, 2.0], [71.0, 72.0], [1.0, 2.0]]
+    assert fitted.validation_start.day == 8
+    assert fitted.eval_sample == model.eval_sample == 0.25
