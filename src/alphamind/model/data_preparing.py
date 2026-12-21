@@ -471,6 +471,13 @@ def _training_result(names, index, x, y, risks, pre_process, post_process, valid
     return {"x_names": names, "train": prepare(slice(None))}
 
 
+def _risk_aliases(risk_names, other_names):
+    prefix = "__risk_"
+    while any(name.startswith(prefix) for name in other_names):
+        prefix = "_" + prefix
+    return [prefix + name for name in risk_names]
+
+
 def _prior_session_training(
     engine,
     transformer,
@@ -533,10 +540,7 @@ def _prior_session_training(
         labels = _available_labels(factors, targets, ref, ref_date)
     except pa.ArrowException as exc:
         raise ValueError(f"Invalid labels for training on {ref_date}: {exc}") from exc
-    risk_prefix = "__risk_"
-    while any(name.startswith(risk_prefix) for name in names):
-        risk_prefix = "_" + risk_prefix
-    exposure_columns = [risk_prefix + name for name in risk_columns]
+    exposure_columns = _risk_aliases(risk_columns, names)
     label_column = "dx"
     while label_column in names:
         label_column = "_" + label_column
@@ -671,27 +675,8 @@ def fetch_predict_phase(
     transformer = (
         alpha_factors if isinstance(alpha_factors, Transformer) else Transformer(alpha_factors)
     )
-    factor_df, target_df, date_strings = _training_window(
-        engine, transformer, ref_date, frequency, universe, batch, warm_start, fit_target
-    )
-    factor_df = _median_fill(factor_df, transformer.names) if fillna else drop_nulls(factor_df)
-    keys = ["trade_date", "code"]
-    if neutralized_risk:
-        risk_df = engine.fetch_risk_model_range(
-            universe, dates=sorted(set(factor_df["trade_date"].to_pylist())), risk_model=risk_model
-        )[1]
-        used = sorted(set(neutralized_risk).difference(transformer.names))
-        risk_df = drop_nulls(risk_df.select(keys + used))
-        factor_df = factor_df.join(risk_df, keys=keys, join_type="inner")
-    train_x = factor_df.join(target_df, keys=keys, join_type="left outer")
-    train_x = drop_nulls(train_x, [name for name in train_x.column_names if name != "dx"])
-    train_x = train_x.sort_by([("trade_date", "ascending")])
-    risk_exp = to_numpy(train_x, neutralized_risk, dtype=float) if neutralized_risk else None
-    x_values = to_numpy(train_x, transformer.names, dtype=float)
-    y_values = to_numpy(train_x, ["dx"], dtype=float)
-    date_label = pc.cast(train_x["trade_date"], pa.int64()).to_numpy(zero_copy_only=False)
-    dates = np.unique(date_label)
-    if not len(dates) or dates[-1] != timestamp_scalar(ref_date).value:
+
+    def empty_prediction():
         return {
             "x_names": transformer.names,
             "predict": {
@@ -700,6 +685,37 @@ def fetch_predict_phase(
                 "y": np.array([]),
             },
         }
+
+    factor_df, target_df, date_strings = _training_window(
+        engine, transformer, ref_date, frequency, universe, batch, warm_start, fit_target
+    )
+    factor_df = _median_fill(factor_df, transformer.names) if fillna else drop_nulls(factor_df)
+    keys = ["trade_date", "code"]
+    risk_names = list(neutralized_risk) if neutralized_risk else []
+    if risk_names:
+        risk_df = engine.fetch_risk_model_range(
+            universe, dates=sorted(set(factor_df["trade_date"].to_pylist())), risk_model=risk_model
+        )[1]
+        risk_df = drop_nulls(risk_df.select(keys + risk_names))
+        if not risk_df.num_rows:
+            # Arrow cannot join a null-typed exposure even after all rows are filtered.
+            return empty_prediction()
+        exposure_columns = _risk_aliases(
+            risk_names, factor_df.column_names + target_df.column_names
+        )
+        factor_df = factor_df.join(
+            risk_df.rename_columns(keys + exposure_columns), keys=keys, join_type="inner"
+        )
+    train_x = factor_df.join(target_df, keys=keys, join_type="left outer")
+    train_x = drop_nulls(train_x, [name for name in train_x.column_names if name != "dx"])
+    train_x = train_x.sort_by([("trade_date", "ascending")])
+    risk_exp = to_numpy(train_x, exposure_columns, dtype=float) if risk_names else None
+    x_values = to_numpy(train_x, transformer.names, dtype=float)
+    y_values = to_numpy(train_x, ["dx"], dtype=float)
+    date_label = pc.cast(train_x["trade_date"], pa.int64()).to_numpy(zero_copy_only=False)
+    dates = np.unique(date_label)
+    if not len(dates) or dates[-1] != timestamp_scalar(ref_date).value:
+        return empty_prediction()
     end = dates[-1]
     start = dates[-batch] if batch <= len(dates) else dates[0]
     left = bisect.bisect_left(date_label, start)
