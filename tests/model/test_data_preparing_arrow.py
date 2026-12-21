@@ -303,6 +303,67 @@ def test_training_aliases_are_distinct_from_neutralization_columns():
     assert train["x"].to_pydict() == {"BETA": [0.0, 3.0], "BETA__factor": [0.0, 5.0]}
 
 
+@pytest.mark.parametrize(
+    "first_beta, expected",
+    [
+        (0.0, {"000001": (2.0, 3.0, 0.03), "000002": (0.0, 0.0, 0.0)}),
+        (None, {"000002": (0.0, 0.0, 0.0)}),
+        (np.nan, {"000002": (0.0, 0.0, 0.0)}),
+    ],
+    ids=["present", "null", "nan"],
+)
+def test_predict_phase_uses_risk_exposure_when_factor_alias_matches(first_beta, expected):
+    class Aliased(ArrowEngine):
+        def fetch_factor_range(self, *args, **kwargs):
+            return pa.table({**self.keys, "BETA": [2.0, 4.0] * 2, "__risk_BETA": [3.0, 5.0] * 2})
+
+        def fetch_risk_model_range(self, *args, **kwargs):
+            risk = pa.table({**self.keys, "BETA": [1.0, 0.0, first_beta, 1.0]})
+            return None, risk.take([1, 3, 0, 2])
+
+    result = fetch_predict_phase(
+        Aliased(),
+        {"BETA": "x", "__risk_BETA": "z"},
+        "2026-01-06",
+        "1b",
+        Universe("hs300"),
+        neutralized_risk=["BETA"],
+    )
+    predict = result["predict"]
+    assert result["x_names"] == ["BETA", "__risk_BETA"]
+    assert predict["x"].schema == pa.schema([(name, pa.float64()) for name in result["x_names"]])
+    assert sorted(predict["code"]) == sorted(expected)
+    assert predict["x"].num_rows == len(predict["y"]) == len(expected)
+    for code, row, label in zip(predict["code"], predict["x"].to_pylist(), predict["y"]):
+        assert (row["BETA"], row["__risk_BETA"], label) == pytest.approx(expected[code])
+
+
+@pytest.mark.parametrize("alias", ["alpha", "BETA"])
+@pytest.mark.parametrize("risk_type", [None, pa.float64()], ids=["inferred", "float64"])
+def test_predict_phase_empty_for_all_null_exposure(alias, risk_type):
+    class MissingExposure(ArrowEngine):
+        def fetch_factor_range(self, *args, **kwargs):
+            return pa.table({**self.keys, alias: [2.0, 4.0] * 2, "z": [3.0, 5.0] * 2})
+
+        def fetch_risk_model_range(self, *args, **kwargs):
+            beta = pa.array([None] * 4, type=risk_type)
+            return None, pa.table({**self.keys, "SIZE": [1.0] * 4, "BETA": beta})
+
+    result = fetch_predict_phase(
+        MissingExposure(),
+        {alias: "x", "z": "z"},
+        "2026-01-06",
+        "1b",
+        Universe("hs300"),
+        neutralized_risk=["SIZE", "BETA"],
+    )
+    predict = result["predict"]
+    assert result["x_names"] == [alias, "z"]
+    assert predict["x"].schema == pa.schema([(alias, pa.float64()), ("z", pa.float64())])
+    assert predict["x"].num_rows == 0
+    assert predict["code"].shape == predict["y"].shape == (0,)
+
+
 def test_data_package_keeps_candidates_without_forward_labels():
     class Incomplete(ArrowEngine):
         def fetch_dx_return_range(self, *args, **kwargs):
