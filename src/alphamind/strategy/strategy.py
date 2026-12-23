@@ -68,6 +68,36 @@ def _fetch_returns(fetch, *args, **kwargs):
     return rows
 
 
+def _backtest_rows(factors, industries, benchmark, risk, returns):
+    keys = ["trade_date", "code"]
+    validate_unique_keys(returns, keys, "Forward returns")
+    validated = returns.select(keys)
+    if all(t.select(keys).equals(validated) for t in (factors, industries, benchmark, risk)):
+        # The same unique, non-null keys in the same order make all four joins redundant.
+        tables = [factors] + [t.drop(keys) for t in (industries, benchmark, risk, returns)]
+        return pa.Table.from_arrays(
+            [column for t in tables for column in t.columns],
+            names=[name for t in tables for name in t.column_names],
+        )
+    rows = factors.join(industries, keys=keys, join_type="inner")
+    rows = rows.join(benchmark, keys=keys, join_type="left outer")
+    rows = rows.join(risk, keys=keys, join_type="inner")
+    validate_unique_keys(rows, keys, "Decision data")
+    return rows.join(returns, keys=keys, join_type="left outer")
+
+
+def _daily_prices(data):
+    # Prepared data is sorted. Preserve within-day order for caller-supplied panels too.
+    runs = pc.run_end_encode(as_arrow_array(data["trade_date"]))
+    if pc.any(pc.greater(runs.values[:-1], runs.values[1:])).as_py():
+        data = data.sort_by("trade_date")
+        runs = pc.run_end_encode(as_arrow_array(data["trade_date"]))
+    start = 0
+    for day, stop in zip(runs.values.to_pylist(), runs.run_ends.to_pylist()):
+        yield day, data.slice(start, stop - start)
+        start = stop
+
+
 def _rebalance_error(day, status, initial_status, solver_status):
     return PortfolioBuilderException(
         f"Portfolio construction on {day.date()} failed with {status}",
@@ -185,16 +215,11 @@ class Strategy:
             horizon=self.horizon,
             offset=1,
         )
-        validate_unique_keys(returns, ["trade_date", "code"], "Forward returns")
-        total_data = factors.join(industries, keys=["trade_date", "code"], join_type="inner")
-        total_data = total_data.join(benchmark, keys=["trade_date", "code"], join_type="left outer")
+        total_data = _backtest_rows(factors, industries, benchmark, risk_exposure, returns)
         weight_index = total_data.schema.get_field_index("weight")
         total_data = total_data.set_column(
             weight_index, "weight", pc.fill_null(total_data["weight"], 0.0)
         )
-        total_data = total_data.join(risk_exposure, keys=["trade_date", "code"], join_type="inner")
-        validate_unique_keys(total_data, ["trade_date", "code"], "Decision data")
-        total_data = total_data.join(returns, keys=["trade_date", "code"], join_type="left outer")
         total_data = total_data.append_column(
             "benchmark", pc.cast(pc.greater(total_data["weight"], 0.0), pa.float64())
         )
@@ -230,35 +255,41 @@ class Strategy:
 
     def _settle(self, day, executed, prices):
         """Match this decision's actual holdings to returns, including retained exits."""
-        validate_unique_keys(executed, ["code"], f"Holdings on {day.date()}")
         codes = executed["code"]
+        if codes.null_count or len(pc.unique(codes)) != len(codes):
+            validate_unique_keys(executed, ["code"], f"Holdings on {day.date()}")
         weights = column_values(executed, "weight")
         held = weights != 0.0
-        indices = pc.index_in(codes, value_set=prices["code"])
-        benchmark = pc.take(prices["weight"], indices)
-        outside = pc.and_(pc.is_null(indices), pa.array(held))
-        fetch = getattr(self.engine, "fetch_dx_return", None)
-        if pc.any(outside).as_py() and fetch is not None:
-            extra = _fetch_returns(
-                fetch,
-                day.strftime("%Y-%m-%d"),
-                codes.filter(outside).to_pylist(),
-                horizon=self.horizon,
-                offset=1,
-            )
-            validate_unique_keys(extra, ["code"], "Retained returns")
-            fields = ["code", "dx", "label_end_date"]
-            prices = pa.concat_tables(
-                [prices.select(fields), extra.select(fields)], promote_options="permissive"
-            )
+        if codes.equals(prices["code"]):
+            benchmark, dx, ends = prices["weight"], prices["dx"], prices["label_end_date"]
+        else:
             indices = pc.index_in(codes, value_set=prices["code"])
-        dx = pc.take(prices["dx"], indices)
+            benchmark = pc.take(prices["weight"], indices)
+            outside = pc.and_(pc.is_null(indices), pa.array(held))
+            fetch = getattr(self.engine, "fetch_dx_return", None)
+            if pc.any(outside).as_py() and fetch is not None:
+                extra = _fetch_returns(
+                    fetch,
+                    day.strftime("%Y-%m-%d"),
+                    codes.filter(outside).to_pylist(),
+                    horizon=self.horizon,
+                    offset=1,
+                )
+                validate_unique_keys(extra, ["code"], "Retained returns")
+                fields = ["code", "dx", "label_end_date"]
+                prices = pa.concat_tables(
+                    [prices.select(fields), extra.select(fields)], promote_options="permissive"
+                )
+                indices = pc.index_in(codes, value_set=prices["code"])
+            dx = pc.take(prices["dx"], indices)
+            ends = pc.take(prices["label_end_date"], indices)
         realized = dx.to_numpy(zero_copy_only=False)
         invalid = np.flatnonzero(held & ~np.isfinite(realized))
         if invalid.size:
             code = codes[int(invalid[0])].as_py()
             raise ValueError(f"Missing or invalid return on {day.date()} for held code {code!r}")
-        ends = pc.take(prices["label_end_date"], indices).filter(pa.array(held))
+        if not held.all():
+            ends = ends.filter(pa.array(held))
         if pc.any(pc.less_equal(ends, day)).as_py():
             raise ValueError(f"Invalid return window end on {day.date()}")
         # An all-cash portfolio has a known zero return at the decision.
@@ -312,12 +343,12 @@ class Strategy:
         positions = []
         pending = deque()
         missing_end = False
-        dates = sorted(pc.unique(self.total_data["trade_date"]).to_pylist())
-        for ref_date in dates:
+        dates = []
+        for ref_date, prices in _daily_prices(self.total_data):
+            dates.append(ref_date)
             # Release complete windows in decision order, never on their last price date.
             while pending and pending[0][0] is not None and pending[0][0] < ref_date:
                 executor.update(data_dict=pending.popleft()[1])
-            prices = self.total_data.filter(pc.equal(self.total_data["trade_date"], ref_date))
             if "label_end_date" not in prices.column_names:
                 prices = prices.append_column(
                     "label_end_date", pa.nulls(prices.num_rows, type=prices["trade_date"].type)
@@ -327,6 +358,8 @@ class Strategy:
             codes = data["code"]
             if previous_pos is None:
                 current_position = None
+            elif codes.equals(previous_pos["code"]) and not previous_pos["weight"].null_count:
+                current_position = column_values(previous_pos, "weight")
             else:
                 current_position = align_values(
                     codes, previous_pos["code"], previous_pos["weight"]
@@ -390,9 +423,10 @@ class Strategy:
                     rebalance,
                 )
             target_pos = target_pos.append_column("code", codes)
-            target_pos = target_pos.append_column(
-                "trade_date", pa.repeat(ref_date, target_pos.num_rows)
-            )
+            trade_date = data["trade_date"]
+            if trade_date.type != pa.timestamp("us", tz="UTC"):
+                trade_date = pa.repeat(ref_date, target_pos.num_rows)
+            target_pos = target_pos.append_column("trade_date", trade_date)
             turn_over, executed_pos = executor.execute(target_pos=target_pos)
             if (
                 policy is not None
@@ -408,9 +442,9 @@ class Strategy:
                 )
             if return_diagnostics:
                 diagnostics.append(dict(rebalance, turn_over=turn_over))
-            executed_pos = with_column(
-                executed_pos, "trade_date", pa.repeat(ref_date, executed_pos.num_rows)
-            )
+            if executed_pos.num_rows != len(trade_date):
+                trade_date = pa.repeat(trade_date[0], executed_pos.num_rows)
+            executed_pos = with_column(executed_pos, "trade_date", trade_date)
             snapshot, ret, end = self._settle(ref_date, executed_pos, prices)
             if end is None and not missing_end:
                 alpha_logger.warning(
