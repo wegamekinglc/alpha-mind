@@ -6,7 +6,7 @@ import pyarrow.compute as pc
 import pytest
 
 from alphamind.api import fetch_data_package, fetch_predict_phase, fetch_train_phase
-from alphamind.data.arrow import column_values
+from alphamind.data.arrow import column_values, validate_unique_keys
 from alphamind.data.engines.sqlengine.constants import total_risk_factors
 from alphamind.data.engines.universe import Universe
 from alphamind.model.data_preparing import prepare_data
@@ -324,6 +324,58 @@ def test_legacy_training_does_not_drop_only_label_for_missing_risk():
     assert train["code"].tolist() == ["000002"]
     assert train["x"]["x"].to_pylist() == [3.0]
     np.testing.assert_allclose(train["y"], [[0.02]])
+
+
+def test_train_reuses_validated_rows_before_date_holdout(monkeypatch):
+    engine = ArrowEngine()
+    factors = engine.fetch_factor_range(None, None).take([3, 0, 2, 1])
+    labels = engine.fetch_dx_return_range(None).take([1, 2, 0, 3])
+    _, risk = engine.fetch_risk_model_range(None)
+    engine.fetch_factor_range = lambda *a, **kw: factors
+    engine.fetch_dx_return_range = lambda *a, **kw: labels
+    engine.fetch_risk_model_range = lambda *a, **kw: (None, risk.take([2, 3, 1]))
+    checked = []
+
+    def validate(table, keys, source):
+        validate_unique_keys(table, keys, source)
+        checked.append(len(table))
+
+    monkeypatch.setattr("alphamind.model.data_preparing.validate_unique_keys", validate)
+    result = fetch_train_phase(
+        engine, ["x"], "2026-01-07", "1b", Universe("hs300"), batch=2, validation_size=1
+    )
+    assert result["train"]["code"].tolist() == ["000002"]
+    assert result["train"]["x"]["x"].to_pylist() == [3.0]
+    np.testing.assert_allclose(result["train"]["y"], [[0.02]])
+    valid = result["validation"]
+    assert valid["index"]["trade_date"].to_pylist() == [engine.dates[1]] * 2
+    assert valid["code"].tolist() == ["000001", "000002"]
+    assert valid["x"]["x"].to_pylist() == [2.0, 4.0]
+    np.testing.assert_allclose(valid["y"], [[0.03], [0.04]])
+    assert sorted(checked) == [3, 4]
+
+
+@pytest.mark.parametrize("source", ["factor", "label", "risk"])
+@pytest.mark.parametrize("package", [False, True])
+def test_aligned_training_rejects_duplicate_rows(source, package):
+    engine = ArrowEngine()
+    factors = engine.fetch_factor_range(None, None)
+    labels = engine.fetch_dx_return_range(None)
+    _, risks = engine.fetch_risk_model_range(None)
+
+    def rows(table, name):
+        return pa.concat_tables([table, table.slice(0, 1)]) if source == name else table
+
+    engine.fetch_factor_range = lambda *a, **kw: rows(factors, "factor")
+    engine.fetch_dx_return_range = lambda *a, **kw: rows(labels, "label")
+    engine.fetch_risk_model_range = lambda *a, **kw: (None, rows(risks, "risk"))
+    with pytest.raises(ValueError, match="duplicate key.*000001"):
+        if package:
+            fetch_data_package(
+                engine, ["x"], "2026-01-06", "2026-01-06", "1b", Universe("hs300"), 300
+            )
+        else:
+            fetch_train_phase(engine, ["x"], "2026-01-06", "1b", Universe("hs300"))
 
 
 def test_training_aliases_are_distinct_from_neutralization_columns():
