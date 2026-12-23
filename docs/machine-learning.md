@@ -275,6 +275,10 @@ still set to `null` or `NaN` are excluded from the prediction cross-section.
 Assets with missing requested risk exposures are also excluded. Forward
 labels are joined by `(trade_date, code)` and may be missing.
 
+Risk queries receive distinct factor dates in ascending order. The reference
+date comparison respects the Arrow timestamp unit (seconds through nanoseconds)
+and compares instants across time zones.
+
 When the reference date is the latest eligible date, preprocessing uses
 up to the last `batch` available dates ending on that date. The result keeps
 only the reference-date rows. Its `predict` dictionary contains an Arrow

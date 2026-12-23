@@ -693,9 +693,9 @@ def fetch_predict_phase(
     keys = ["trade_date", "code"]
     risk_names = list(neutralized_risk) if neutralized_risk else []
     if risk_names:
-        risk_df = engine.fetch_risk_model_range(
-            universe, dates=sorted(set(factor_df["trade_date"].to_pylist())), risk_model=risk_model
-        )[1]
+        # Distinct instants can still compare equal in Python when local clocks go back.
+        dates = sorted(set(pc.unique(factor_df["trade_date"]).to_pylist()))
+        risk_df = engine.fetch_risk_model_range(universe, dates=dates, risk_model=risk_model)[1]
         risk_df = drop_nulls(risk_df.select(keys + risk_names))
         if not risk_df.num_rows:
             # Arrow cannot join a null-typed exposure even after all rows are filtered.
@@ -712,9 +712,9 @@ def fetch_predict_phase(
     risk_exp = to_numpy(train_x, exposure_columns, dtype=float) if risk_names else None
     x_values = to_numpy(train_x, transformer.names, dtype=float)
     y_values = to_numpy(train_x, ["dx"], dtype=float)
-    date_label = pc.cast(train_x["trade_date"], pa.int64()).to_numpy(zero_copy_only=False)
+    date_label = train_x["trade_date"].to_numpy(zero_copy_only=False)
     dates = np.unique(date_label)
-    if not len(dates) or dates[-1] != timestamp_scalar(ref_date).value:
+    if not len(dates) or dates[-1] != np.datetime64(timestamp_scalar(ref_date).value, "us"):
         return empty_prediction()
     end = dates[-1]
     start = dates[-batch] if batch <= len(dates) else dates[0]

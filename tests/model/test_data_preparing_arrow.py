@@ -124,6 +124,51 @@ def test_train_phase_normalizes_utc_timestamp_units(unit):
     assert result["train"]["code"].tolist() == ["000001", "000002"]
 
 
+@pytest.mark.parametrize(
+    "unit, zone, fill",
+    [
+        ("s", "UTC", False),
+        ("ms", "Asia/Shanghai", False),
+        ("us", "UTC", True),
+        ("ns", "America/New_York", False),
+    ],
+)
+def test_prediction_queries_distinct_sorted_dates_in_source_type(unit, zone, fill):
+    engine = ArrowEngine()
+    dates = pa.array(engine.keys["trade_date"], type=pa.timestamp(unit, tz=zone))
+    engine.keys["trade_date"] = dates
+    factors = pa.table({**engine.keys, "BETA": [2.0, 3.0, None if fill else 4.0, 4.0]})
+    factors = factors.take([3, 0, 2, 1])
+    engine.fetch_factor_range = lambda *a, **kw: pa.concat_tables(
+        [factors.slice(0, 2), factors.slice(2)]
+    )
+    risk = pa.table({**engine.keys, "BETA": [0.0, 1.0, 0.0, 1.0]})
+    expected = sorted(set(dates.to_pylist()))
+
+    def fetch_risk(universe, dates, risk_model):
+        assert dates == expected
+        for actual, original in zip(dates, expected):
+            assert type(actual) is type(original)
+            assert actual.tzinfo == original.tzinfo
+        return None, risk.take([1, 3, 2, 0])
+
+    engine.fetch_risk_model_range = fetch_risk
+    result = fetch_predict_phase(
+        engine,
+        ["BETA"],
+        "2026-01-06",
+        "1b",
+        Universe("hs300"),
+        fillna=fill,
+        neutralized_risk=["BETA"],
+    )["predict"]
+    assert result["x"].schema == pa.schema([("BETA", pa.float64())])
+    order = np.argsort(result["code"])
+    np.testing.assert_array_equal(result["code"][order], ["000001", "000002"])
+    np.testing.assert_allclose(result["x"]["BETA"].to_numpy()[order], [4.0, 0.0])
+    np.testing.assert_allclose(result["y"][order], [0.03, 0.0])
+
+
 def test_data_package_preserves_datetime_bucket_keys():
     result = fetch_data_package(
         ArrowEngine(),
