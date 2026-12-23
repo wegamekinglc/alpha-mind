@@ -16,6 +16,7 @@ import pyarrow as pa
 
 from alphamind.analysis.calculators import calculate_turn_over
 from alphamind.benchmarks import research
+from alphamind.benchmarks.strategy import strategy_operation
 from alphamind.data.arrow import read_parquet, write_parquet
 from alphamind.data.neutralize import neutralize
 from alphamind.data.standardize import standardize
@@ -221,6 +222,8 @@ WORKLOADS: dict[str, Callable[[int], Callable[[], object]]] = {
     "turnover": _turnover_operation,
     "backtest_daily": lambda size: _backtest_operation(size, intraday=False),
     "backtest_intraday": lambda size: _backtest_operation(size, intraday=True),
+    "strategy_prepare": lambda size: strategy_operation(size, prepare=True),
+    "strategy_run": lambda size: strategy_operation(size, prepare=False),
     "parquet": _parquet_operation,
     **research.WORKLOADS,
 }
