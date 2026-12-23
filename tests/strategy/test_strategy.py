@@ -110,6 +110,34 @@ def test_prepare_backtest_data_and_models(strategy):
     assert all(isinstance(model, FakeModel) for model in strategy.alpha_models.values())
 
 
+@pytest.mark.parametrize("source", ["Forward returns", "Decision data"])
+def test_prepare_rejects_duplicate_keys(strategy, monkeypatch, source):
+    if source == "Forward returns":
+        method = "fetch_dx_return_range"
+        rows = with_dates({"dx": [0.1] * 4})
+    else:
+        method = "fetch_factor_range"
+        rows = with_dates({"x": [0.1] * 4})
+    duplicate = pa.concat_tables([rows, rows.slice(0, 1)])
+    monkeypatch.setattr(strategy.engine, method, lambda *a, **kw: duplicate)
+    with pytest.raises(ValueError, match=f"{source} has a duplicate key.*A"):
+        strategy.prepare_backtest_data()
+
+
+def test_strategy_realigns_shuffled_prices_and_interleaved_decisions(strategy, monkeypatch):
+    setting = RunningSetting(bounds={})
+    expected = strategy.run(setting)
+    prices = strategy.engine.fetch_dx_return_range(None, None, 0, 1)
+    monkeypatch.setattr(
+        strategy.engine, "fetch_dx_return_range", lambda *a, **kw: prices.take([3, 1, 0, 2])
+    )
+    strategy.prepare_backtest_data()
+    data = strategy.total_data.take([2, 0, 3, 1])
+    strategy.total_data = pa.concat_tables([data.slice(0, 1), data.slice(1)])
+    actual = strategy.run(setting)
+    assert all(a.equals(b) for a, b in zip(actual, expected))
+
+
 def test_prepare_backtest_models_with_dask_client(strategy):
     class Client:
         def map(self, function, values):
@@ -135,6 +163,18 @@ def test_strategy_run_returns_arrow_performance_and_positions(strategy):
     assert returns["leverage"].to_pylist() == [0.0, 1.0, 1.0]
     np.testing.assert_allclose(returns["turn_over"].to_pylist()[1:], [1.0, 4.0 / 21.0])
     assert "benchmark_weight" in positions.column_names
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "ns"])
+def test_strategy_preserves_position_date_type_for_other_panel_units(strategy, unit):
+    strategy.prepare_backtest_data()
+    data = strategy.total_data
+    dates = data["trade_date"].cast(pa.timestamp(unit, tz="UTC"))
+    strategy.total_data = data.set_column(
+        data.schema.get_field_index("trade_date"), "trade_date", dates
+    )
+    _, positions = strategy.run(RunningSetting(bounds={}))
+    assert positions["trade_date"].equals(data["trade_date"])
 
 
 class VisibleTargetVol(TargetVolExecutor):
@@ -220,6 +260,37 @@ def test_return_window_uses_latest_held_observation(strategy):
     assert snapshot["benchmark_weight"].to_pylist() == [0.3, 0.5, 0.2]
     with pytest.raises(ValueError, match="Invalid return window end"):
         strategy._settle(early, executed, prices)
+
+
+def test_aligned_settlement_skips_lookup_and_checks_held_windows(strategy, monkeypatch):
+    day = timestamp_scalar(DATES[0]).as_py()
+    end = day + dt.timedelta(days=1)
+    prices = pa.table(
+        {
+            "code": ["A", "B", "C"],
+            "weight": [0.25, 0.25, 0.5],
+            "dx": [np.log1p(0.10), np.log1p(-0.02), None],
+            "label_end_date": [end, None, day],
+        }
+    )
+    holdings = pa.table({"code": ["A", "B", "C"], "weight": [0.5, -0.25, 0.0]})
+    monkeypatch.setattr(
+        strategy_module.pc, "index_in", lambda *a, **kw: pytest.fail("redundant code lookup")
+    )
+    snapshot, ret, realized = strategy._settle(day, holdings, prices)
+    assert snapshot["dx"].equals(prices["dx"])
+    assert snapshot["benchmark_weight"].equals(prices["weight"])
+    assert ret == pytest.approx(0.055)
+    assert realized is None
+    with pytest.raises(ValueError, match="Invalid return window end"):
+        strategy._settle(end, holdings, prices)
+
+
+@pytest.mark.parametrize("codes, error", [(["A", "A"], "duplicate key"), (["A", None], "null key")])
+def test_even_aligned_holdings_require_valid_keys(strategy, codes, error):
+    rows = pa.table({"code": codes, "weight": [0.5, 0.5]})
+    with pytest.raises(ValueError, match=error):
+        strategy._settle(timestamp_scalar(DATES[0]).as_py(), rows, rows)
 
 
 def test_missing_return_for_whole_date_reports_held_code(strategy, monkeypatch):

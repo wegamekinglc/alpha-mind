@@ -105,6 +105,20 @@ The local reference run used Python 3.13.9 and PyArrow 24.0.0 on WSL2 with an In
 | `backtest_daily` | 3.913 | 161.570 |
 | `backtest_intraday` | 2.618 | 102.782 |
 
+## Strategy workloads
+
+The default suite and scheduled job also exercise the [strategy factories](../src/alphamind/benchmarks/strategy.py).
+
+```bash
+uv run --frozen alphamind-benchmarks --case strategy_prepare --case strategy_run \
+  --size 10000 --samples 10 --warmup 3 --output benchmark-results/strategy
+```
+
+- `strategy_prepare` calls `Strategy.prepare_backtest_data` on every sample with aligned in-memory factor, industry, benchmark, risk and forward-return tables.
+- `strategy_run` prepares the data once before timing. Each sample calls `Strategy.run` with a fixed linear signal, long-short weights and a fresh naive executor. It includes rebalancing, turnover, settlement of executed holdings and construction of both output tables.
+
+Both cases count decision rows. Each session contains up to `ceil(size / 100)` securities, with any partial session last. Sizes 10,000 and 100,000 give 100 sessions of 100 and 1,000 securities respectively. Scores rotate by security and session. Returns have a known next-session realization date. Input generation, database access and model fitting are outside the timer.
+
 ## Parameters
 
 - `--size`: workload row count, defaulting to 10,000. It must be positive.

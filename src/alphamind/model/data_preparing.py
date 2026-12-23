@@ -85,27 +85,24 @@ def _median_fill(table, columns):
     return cf.compute(table, lambda input_table: input_table.sql(query))
 
 
-def _merge_df(engine, names, factor_df, target_df, universe, dates, risk_model, neutralized_risk):
+def _merge_df(engine, names, data, universe, dates, risk_model, neutralized_risk):
+    """Align risk once against the joint factor and label rows."""
     keys = ["trade_date", "code"]
     risk_df = engine.fetch_risk_model_range(universe, dates=dates, risk_model=risk_model)[1]
     risk_names = list(neutralized_risk) if neutralized_risk is not None else []
     used_risks = sorted(set(total_risk_factors).difference(names).union(risk_names))
     risk_df = drop_nulls(risk_df.select(keys + used_risks))
-    for source, table in (("Factors", factor_df), ("Labels", target_df), ("Risk", risk_df)):
-        validate_unique_keys(table, keys, source)
+    validate_unique_keys(data, keys, "Factors")
+    validate_unique_keys(risk_df, keys, "Risk")
     # Factor aliases may also be requested risk columns. Keep them separate until extraction.
     prefix = "__factor_"
     while any(name.startswith(prefix) for name in used_risks):
         prefix = "_" + prefix
     aliases = {name: f"{prefix}{index}" for index, name in enumerate(names)}
-    factor_df = factor_df.rename_columns(
-        [aliases.get(name, name) for name in factor_df.column_names]
-    )
+    data = data.rename_columns([aliases.get(name, name) for name in data.column_names])
     # Keep one row order for all numerical inputs, even if a risk record is missing.
-    rows = (
-        target_df.join(risk_df, keys=keys, join_type="inner")
-        .join(factor_df, keys=keys, join_type="inner")
-        .sort_by([(key, "ascending") for key in keys])
+    rows = data.join(risk_df, keys=keys, join_type="inner").sort_by(
+        [(key, "ascending") for key in keys]
     )
     factor_names = list(aliases.values())
     risk_exp = to_numpy(rows, risk_names, dtype=float) if risk_names else None
@@ -298,11 +295,12 @@ def fetch_data_package(
         fit_target=fit_target,
         include_unlabeled=True,
     )
+    # prepare_data projects both tables from the same rows, including unlabeled candidates.
+    data = factor_df.append_column("dx", target_df["dx"])
     target_df, dates, date_label, risk_exp, x_values, y_values, codes = _merge_df(
         engine,
         transformer.names,
-        factor_df,
-        target_df,
+        data,
         universe,
         dates,
         risk_model,
@@ -620,13 +618,10 @@ def fetch_train_phase(
     )
     keys = ["trade_date", "code"]
     data = drop_nulls(factor_df.join(target_df, keys=keys, join_type="inner"))
-    target = data.select(keys + ["dx"])
-    factors = data.select(keys + transformer.names)
     rows, dates, date_label, risk_exp, x_values, y_values, _ = _merge_df(
         engine,
         transformer.names,
-        factors,
-        target,
+        data.select(keys + ["dx"] + transformer.names),
         universe,
         date_strings,
         risk_model,
@@ -693,9 +688,9 @@ def fetch_predict_phase(
     keys = ["trade_date", "code"]
     risk_names = list(neutralized_risk) if neutralized_risk else []
     if risk_names:
-        risk_df = engine.fetch_risk_model_range(
-            universe, dates=sorted(set(factor_df["trade_date"].to_pylist())), risk_model=risk_model
-        )[1]
+        # Distinct instants can still compare equal in Python when local clocks go back.
+        dates = sorted(set(pc.unique(factor_df["trade_date"]).to_pylist()))
+        risk_df = engine.fetch_risk_model_range(universe, dates=dates, risk_model=risk_model)[1]
         risk_df = drop_nulls(risk_df.select(keys + risk_names))
         if not risk_df.num_rows:
             # Arrow cannot join a null-typed exposure even after all rows are filtered.
@@ -712,9 +707,9 @@ def fetch_predict_phase(
     risk_exp = to_numpy(train_x, exposure_columns, dtype=float) if risk_names else None
     x_values = to_numpy(train_x, transformer.names, dtype=float)
     y_values = to_numpy(train_x, ["dx"], dtype=float)
-    date_label = pc.cast(train_x["trade_date"], pa.int64()).to_numpy(zero_copy_only=False)
+    date_label = train_x["trade_date"].to_numpy(zero_copy_only=False)
     dates = np.unique(date_label)
-    if not len(dates) or dates[-1] != timestamp_scalar(ref_date).value:
+    if not len(dates) or dates[-1] != np.datetime64(timestamp_scalar(ref_date).value, "us"):
         return empty_prediction()
     end = dates[-1]
     start = dates[-batch] if batch <= len(dates) else dates[0]

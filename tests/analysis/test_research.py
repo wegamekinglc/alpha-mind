@@ -6,6 +6,7 @@ import pytest
 from scipy.stats import norm
 
 import alphamind.api as api
+from alphamind.analysis.experiments import _permutation
 
 
 def date(i):
@@ -83,6 +84,35 @@ def test_paired_ic_uses_common_finite_rows_and_checks_labels():
         api.compare_predictions(a, b.set_column(2, "target", pa.array(np.ones(8))))
     with pytest.raises(ValueError, match="keys"):
         api.compare_predictions(a, b.slice(1))
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+@pytest.mark.parametrize(
+    "strata, groups",
+    [
+        ((), [[0, 2, 3, 6, 9, 10, 11], [1, 4, 7], [5, 8]]),
+        (("sector", "signal_at"), [[0, 2, 10, 11], [1, 4, 7], [3, 6], [5, 8], [9]]),
+    ],
+)
+def test_permutation_preserves_first_seen_groups_and_random_stream(unit, strata, groups):
+    dates = [2, 1, 2, 2, 1, None, 2, 1, None, 2, 2, 2]
+    times = [1, 1, 1, 2, 1, 0, 2, 1, 0, 1, 1, 1]
+    test = pa.table(
+        {
+            "trade_date": pa.array(dates, type=pa.timestamp(unit, tz="UTC")),
+            "sector": ["X", None, "X", "X", None, "A", "X", None, "A", None, "X", "X"],
+            "signal_at": pa.array(times, type=pa.timestamp(unit, tz="Asia/Shanghai")),
+        }
+    )
+    test = pa.concat_tables([test.slice(0, 5), test.slice(5)])
+    rng = np.random.default_rng(42)
+    reference = np.random.default_rng(42)
+    for _ in range(3):
+        expected = np.empty(len(test), dtype=np.int64)
+        for group in groups:
+            expected[group] = reference.permutation(group)
+        np.testing.assert_array_equal(_permutation(test, strata, rng), expected)
+    assert rng.random() == reference.random()
 
 
 def test_grouped_holdout_importance_recovers_signal_and_repeated_copy():

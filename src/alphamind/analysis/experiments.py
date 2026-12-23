@@ -50,11 +50,19 @@ def compare_predictions(baseline, candidate):
     return result
 
 
+def _group_values(column):
+    if not pa.types.is_timestamp(column.type):
+        return column.to_pylist()
+    # Convert each instant once, retaining Python equality for local times and nulls.
+    encoded = pc.dictionary_encode(column.combine_chunks())
+    values = encoded.dictionary.to_pylist()
+    return (values[i] if i is not None else None for i in encoded.indices.to_pylist())
+
+
 def _permutation(test, strata, rng):
     groups = {}
-    for i, row in enumerate(
-        zip(*(test[name].to_pylist() for name in ["trade_date"] + list(strata)))
-    ):
+    columns = [_group_values(test[name]) for name in ["trade_date"] + list(strata)]
+    for i, row in enumerate(zip(*columns)):
         groups.setdefault(row, []).append(i)
     indices = np.empty(test.num_rows, dtype=np.int64)
     for positions in groups.values():
