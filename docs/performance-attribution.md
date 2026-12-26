@@ -49,6 +49,45 @@ sum(abs(current_weight - previous_weight))
 
 Use one row per date and security. The Arrow result has one row per date, in chronological order. The first period is measured against an empty portfolio, and securities that disappear or appear are assigned zero weight as needed. Executors use the same full L1 convention.
 
+### Rebalancing to unchanged weights
+
+Two 50% targets stay the same after A gains 20% and B loses 20%.
+`calculate_turn_over` and the default `portfolio_report` compare the targets,
+so the second turnover is zero. To measure the trades needed to restore
+equal weights, use [drifted turnover](research-validation.md#turnover-after-market-moves).
+
+```python
+from datetime import date
+from math import isclose, log1p
+
+import pyarrow as pa
+
+from alphamind.api import portfolio_report
+
+first, second, end = (date(2026, 1, d) for d in (5, 6, 7))
+holdings = pa.table(
+    {
+        "trade_date": [first, first, second, second],
+        "label_end_date": [second, second, end, end],
+        "code": ["A", "B"] * 2,
+        "weight": [0.5] * 4,
+        "dx": [log1p(0.2), log1p(-0.2), 0.0, 0.0],
+    }
+)
+fees = dict(transaction_cost_bps=10)
+snapshot = portfolio_report(holdings, **fees)["performance"]
+drifted = portfolio_report(holdings, turnover_basis="drifted", **fees)["performance"]
+assert snapshot["turn_over"].to_pylist() == [1.0, 0.0]
+assert isclose(snapshot["nav"][-1].as_py(), 0.999)
+assert isclose(drifted["turn_over"][1].as_py(), 0.2 / 0.999)
+assert isclose(drifted["nav"][-1].as_py(), 0.9988)
+```
+
+After the first fee, cash is −0.001. The securities are worth 0.6 and
+0.4 at the next decision. Each new target is worth `0.999 / 2 = 0.4995`.
+Selling 0.1005 of A and buying 0.0995 of B costs another 0.0002 in
+initial NAV units. The reported fee fraction is `0.0002 / 0.999`.
+
 ## Reconcile intraday fills
 
 Request [intraday fills](strategy-backtesting.md#intraday-fills) with
@@ -125,6 +164,31 @@ In the gap case, A's sale brings in 1.2 and the portfolio spends 1.1995
 on B. The last bar's turnover is `2.3995 / 1.1995` and its cost fraction
 is `0.00119975 / 1.1995`. The previous close was 0.9995, so the net bar
 return is `1.19830025 / 0.9995 - 1`.
+
+### What the period report verifies
+
+[`intraday_period_report`](strategy-backtesting.md#intraday-period-reports)
+checks each bar before summing amounts. Every fill on the **first bar
+with trades** must have `open_nav` exactly 1.0 because the replay starts
+in cash. This check applies once across all periods and is skipped if
+there are no trades. All fills on each later bar must share a finite,
+positive `open_nav`.
+
+The report checks both ratios above to absolute tolerance `1e-12`.
+Positive turnover requires a fill even for a tiny residual trade. A bar
+without fills must have exactly zero turnover and cost. When both tables
+include `signal_timestamp`, each fill must agree with performance and
+point to the preceding bar. When both `fill_price` and `quantity_delta`
+are present, price must be positive and their product must match
+`notional_delta`. This product and the compounded closing NAV use
+`rtol=1e-9` and `atol=1e-12`.
+
+**Later opening valuations come from the fills.** A gap can make the prior
+close an invalid substitute, as in the sale above. Scaling every quantity,
+notional, fee and opening NAV on a later bar by the same positive factor
+can preserve all these checks while changing the period totals. To verify
+absolute amounts independently, compare against a separate opening valuation
+or reconstruct it from cash, holdings and opening prices.
 
 ## Security-level risk attribution
 

@@ -110,6 +110,15 @@ microseconds. Supply the actual publication times when available.
 | `label_start`, `label_end_date` | Inclusive return observations after the decision. The end column is required. An unknown end cannot enter forward training. |
 | `label_available_at` | Publication time at or after the end. A supplied null excludes the row from forward training. |
 
+`sample_index` checks each row independently. It cannot infer a rank's
+availability from `available_at` or `cutoff_at`. Apply a
+[shared cutoff](arrow-data.md#choose-the-cutoff-before-ranking) before
+ranking, then set `feature_available_at` to cover all inputs and membership
+used in that rank. A release one nanosecond before the cutoff can qualify
+for the join. Passing a timestamp with a sub-microsecond remainder as a
+sample time raises `pyarrow.ArrowInvalid`. Keep the original audit times
+and avoid rounding publication times down.
+
 `walk_forward_splits(panel, min_train_dates=4, train_dates=None, test_dates=1)`
 reserves the first four observed dates before the first prediction. An expanding
 window uses all prior dates. Set `train_dates` to a rolling window at least as

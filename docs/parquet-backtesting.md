@@ -48,6 +48,13 @@ entirely from A to B has turnover 2 because both the sale and purchase count.
 This calculation ignores price drift between decisions. The final
 `period_end` settles the last return without an extra liquidation.
 
+The ranking function and CLI always compare targets. For a separate
+[drifted turnover report](research-validation.md#turnover-after-market-moves),
+pass the selected `positions` and original security returns to `portfolio_report`.
+Use `schedule=returns.select(["trade_date", "period_end"])` to reuse the
+typed dates. The report rejects plain `YYYY-MM-DD` strings in `period_end`.
+See the [fee example](../examples/parquet_demo/README.md#compare-gross-and-net-ranked-returns).
+
 Pass `transaction_cost_bps` by keyword to charge basis points per unit of
 turnover. Use a finite, nonnegative number representable as a float.
 Invalid rates, including booleans and Python strings, raise `ValueError`.

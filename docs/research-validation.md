@@ -37,13 +37,17 @@ signals and returns provide no evidence of market predictability.
   equal-industry mean of top-minus-bottom quintile simple returns. The
   `rank/` book equally weights the top 12. The `constrained/` book maximizes
   the same score with one third in each industry and a 1/12 position limit.
-  Both start from cash and pay 10 bps per unit of full turnover.
+  Both start from cash and pay 10 bps per unit of full snapshot turnover.
+  Check `status` (`optimal` or `optimal_inaccurate`) and the realized
+  deviations before using the constrained weights.
 - Development also contains `importance.parquet`, `cpcv/` paths,
   `selection.parquet` and `splits.parquet` for PBO, `sensitivity.parquet`
   for two assumed search sizes, `allocation/` and `meta/`. In
   `stress.parquet` all four scenarios start from cash on the second test
   date. They compare original scores, doubled fees, one-session delayed
-  scores and exclusion of the Auto industry.
+  scores and exclusion of the Auto industry. In `cpcv/`, `performance.parquet`
+  uses snapshot turnover. A second replay writes `drifted.parquet` for the
+  same five paths with [drifted turnover](#turnover-after-market-moves).
 
 ```python
 from pathlib import Path
@@ -95,8 +99,12 @@ so an existing warm-start fit cannot carry trees into a fold.
 panel = am.read_parquet(root.parent / "panel.parquet").slice(0, 56 * 60)
 model = am.LinearRegression(features=["value", "momentum"])
 run = am.run_cpcv(panel, model, trial_id="paths", n_groups=6, test_groups=2, embargo=1)
-paths = am.replay_predictions(run["predictions"], top_n=12, transaction_cost_bps=10)
-assert paths["performance"].num_rows == 5 * 56
+options = dict(top_n=12, transaction_cost_bps=10)
+paths = am.replay_predictions(run["predictions"], **options)
+drifted = am.replay_predictions(run["predictions"], turnover_basis="drifted", **options)
+assert paths["positions"].equals(drifted["positions"])
+assert drifted["performance"].num_rows == 5 * 56
+assert not paths["performance"]["turn_over"].equals(drifted["performance"]["turn_over"])
 ```
 
 `combinatorial_purged_splits` holds out combinations of consecutive date
@@ -128,33 +136,86 @@ has no score. Keep transformations causal and use only known strata.
 
 ## Portfolio accounting
 
-`portfolio_report(positions, returns, transaction_cost_bps=10)` takes
-executed snapshots keyed by `trade_date, code` with `weight` and a return
-table with log return `dx`. Omit `returns` if positions already contain it.
-Specify a `schedule` with `trade_date, period_end` or supply
-`label_end_date`. Every held name must have a finite return and the same end
-as its ledger period. With delayed execution, supply `period_start` for the
-first included return observation after each decision. This checks closed
-realization windows against one another and validates supplied security
-`label_start` values. Without it, the preceding period must end by the next
-decision. Compounding overlapping windows raises an error.
+`portfolio_report(positions, returns)` accounts for one path. Supply finite
+target `weight` values and security log returns `dx`, each keyed uniquely by
+`(trade_date, code)`. Inputs can be unsorted. Omit `returns` if positions
+already contain the returns and any labels. Give a `schedule` with one
+`period_end` per `trade_date` covering exactly the decisions, or supply
+`label_end_date` with the returns. The end must follow the decision.
+Use Arrow dates or UTC timestamps for the schedule. Plain date strings
+in `period_end` fail conversion to UTC microseconds.
+Every held name needs a finite return and any supplied end must match the
+period. Represent a cash date with zero weights and a valid period end.
 
-- The `positions` result includes each security's simple return contribution
-  `weight * expm1(dx)`. The `performance` result records the gross sum,
-  gross leverage, full L1 turnover from the previous snapshot, fees,
-  simple net return, log net return and compounded NAV starting at one.
-  Fees equal turnover times basis points divided by 10,000. Opening trades
-  count. There is no implicit terminal liquidation or drift adjustment.
-- Supply `risk_table` with both keys and numeric factor loadings to add
-  `security`, `factor_returns`, `exposures` and daily `attribution`.
-  Include zero-weight rows for the full regression universe. Every
-  regression row needs a return and exposures. Factor contributions,
-  residual and negative fees must reconcile to net return.
-- `replay_predictions` ranks finite scores descending, breaking ties by
-  ascending code. Each date must contain at least `top_n` finite scores.
-  It assigns equal weights before inspecting realized
-  returns and carries positions across fold boundaries within each trial
-  and path. It returns positions and performance.
+The result is a dictionary of Arrow tables.
+
+- `positions` contains the keys, `weight`, `dx`, any return labels
+  (`label_start`, `label_end_date`) and `contribution`, sorted by date and
+  code. Contribution is `weight * expm1(dx)`. A zero weight contributes
+  zero even with a missing return.
+- `performance` contains the schedule in date order, then `gross_return`
+  (summed contributions), `turn_over`, `transaction_cost`, `net_return`,
+  `log_return`, `nav` and `leverage` (sum of absolute targets). The net
+  simple return is gross less costs. NAV compounds from one. The decision
+  date keeps its [normalized type](arrow-data.md#type-normalization).
+  Window endpoints use UTC microseconds and metrics use `float64`.
+- Supply `risk_table` with unique keys and numeric loadings to add
+  `security`, `exposures`, `factor_returns` and daily `attribution`. Include
+  zero weights for the full regression universe. All regression rows need
+  finite returns, exposures and matching windows. Exposure uses target
+  weights. Factor contributions, residual and negative fees sum to net return.
+
+### Turnover after market moves
+
+Both `portfolio_report` and `replay_predictions` count buys and sells.
+They start in cash, match securities by code, treat absent names as zero
+and leave final holdings open. The keyword `turnover_basis` determines
+which weights to subtract from the new targets before summing absolute
+changes.
+
+| Basis | Weights before rebalancing | Timing requirements |
+| --- | --- | --- |
+| `"snapshot"` (default) | Previous targets | A period can end before or on the next decision date. For delayed execution, use explicit observation windows as described below. |
+| `"drifted"` | For each prior holding, `weight * exp(dx) / (1 + net_return)` using the previous period's values | Each `period_end` must equal the next decision date, if any. A schedule with `period_start` is invalid. |
+
+For delayed snapshot trades, include `period_start` in the schedule for
+`portfolio_report`. It marks the first return observation after each
+decision and must be no later than `period_end`. These closed windows
+must be disjoint. Supplied `label_start` values on held and regression
+rows must match the scheduled starts.
+
+Use drifted turnover only with complete holding-period returns known by
+the next rebalance. The report cannot verify publication times. If supplied,
+`label_start` is the first return observation. In drifted mode it must agree
+across held and regression rows for the date and fall in
+`(trade_date, period_end]`. A one-observation window can start and end on
+the same day.
+
+`transaction_cost_bps` defaults to zero and must be finite and nonnegative.
+The fee fraction is `turn_over * transaction_cost_bps / 10_000`. Drifted
+accounting sizes targets using pre-fee NAV and deducts fees once from cash.
+Cash can be negative, earns no interest and contributes no turnover.
+NAV must remain finite and positive immediately after fees and at period
+end. See the [two-security example](performance-attribution.md#rebalancing-to-unchanged-weights).
+
+### Replay predictions across folds
+
+`replay_predictions(predictions, top_n=12)` takes `trade_date`, `code`,
+`prediction`, `dx` and `label_end_date`. Within each path, every date and
+code pair must be unique even across folds. Set `top_n` to a positive
+integer. Each date needs at least that many finite scores. The function
+selects the top names by descending score and ascending code, then
+weights them equally before checking realized returns.
+
+Each distinct combination of the available `trial_id` and `path_id`
+columns starts in cash at NAV one. With neither column there is one path.
+Holdings, cash and NAV carry across `fold_id` boundaries within a path.
+Use non-null identifiers. Drifted mode also rejects NaN and empty strings
+in codes and path keys. Zero is a valid path ID. Both result tables retain
+the path keys and sort by those keys, then by date. Within a date,
+`positions` sorts by code.
+
+### Adapt existing performance tables
 
 `return_report` accepts existing performance tables. Use `source="rank"`
 with a period end on each row. If the ranked backtest supplied both
@@ -167,9 +228,11 @@ shifted returns to decisions and converts portfolio and benchmark log
 returns to simple returns. Pass the optional strategy `diagnostics` table
 to attach solver, exit turnover and constraint diagnostics after verifying
 decision dates and realized turnover. Excess equals net return less gross leverage
-times benchmark return. `source="intraday"` preserves bar timestamps,
-existing fees and NAV, verifies compounding and rejects an additional cost.
-Aggregate bar returns to comparable windows before cross-strategy analysis.
+times benchmark return. `source="intraday"` needs only `timestamp`, `return`
+and `nav`. It preserves bars and existing fees, verifies compounding and
+rejects an additional cost. To compare with a daily strategy, pass the
+original replay, its fills and a calendar to
+[`intraday_period_report`](strategy-backtesting.md#intraday-period-reports).
 
 ## Event and secondary targets
 
@@ -216,9 +279,10 @@ stopping, when used, stays inside the preceding fit period.
 
 ## Search diagnostics and allocation
 
-Use named performance tables sharing the same non-overlapping decision and
-realization dates with finite simple `net_return`. Keep sampling frequencies
-consistent. Sharpe ratios use sample standard deviation, zero reference
+Give `compare_returns` at least two named performance tables covering the
+same non-overlapping windows. Use at least three periods with finite simple
+`net_return` above −1 and positive variance for each strategy. Keep sampling
+frequencies consistent. Sharpe ratios use sample standard deviation, zero reference
 return and no annualization. `compare_returns` reports total return,
 volatility, drawdown from an initial NAV of one, longest underwater run,
 concentration of absolute returns, optional turnover and summed costs.

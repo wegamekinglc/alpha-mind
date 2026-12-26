@@ -12,7 +12,12 @@ from alphamind.analysis.experiments import (
 )
 from alphamind.analysis.factoranalysis import er_portfolio_analysis, factor_analysis
 from alphamind.analysis.quantileanalysis import er_quantile_analysis, quantile_analysis
-from alphamind.analysis.reporting import portfolio_report, replay_predictions, return_report
+from alphamind.analysis.reporting import (
+    intraday_period_report,
+    portfolio_report,
+    replay_predictions,
+    return_report,
+)
 from alphamind.analysis.selection import (
     compare_returns,
     deflated_sharpe_ratio,
@@ -97,6 +102,7 @@ __all__ = [
     "factor_analysis",
     "portfolio_report",
     "return_report",
+    "intraday_period_report",
     "er_portfolio_analysis",
     "quantile_analysis",
     "er_quantile_analysis",

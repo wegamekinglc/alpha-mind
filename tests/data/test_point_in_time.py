@@ -206,6 +206,104 @@ def test_empty_tables_preserve_complete_schema(inputs):
     assert all(col.null_count == 1 for col in misses.columns[-3:])
 
 
+def test_group_cutoff_includes_unmatched_members_and_decodes_keys_at_nanosecond_precision():
+    decisions = pa.table(
+        {
+            "trade_date": [_day(8)] * 3 + [_day(9)],
+            "code": list("BCAB"),
+            "sector": pa.DictionaryArray.from_arrays([0, 1, 2, 0], ["S", "Z", "S"]),
+            "decision_at": pa.array([T + i for i in (3, 3, 1, 4)], type=UTC_NS),
+        },
+        metadata={"market": "test"},
+    )
+    versions = pa.table(
+        {
+            "code": list("BCBB"),
+            "observation_date": [_day(8)] * 4,
+            "available_at": pa.array([T + i for i in (2, 2, 0, 1)], type=UTC_NS),
+            "value": [20, 30, 0, 5],
+        }
+    )
+    result = data.join_point_in_time(
+        decisions.to_reader(max_chunksize=2),
+        versions.to_batches()[0],
+        feature_columns=["value"],
+        cutoff_by=("sector", "trade_date"),
+        max_age_days=1,
+    )
+    assert result.select(decisions.column_names).equals(decisions, check_metadata=True)
+    assert result.schema[-1] == pa.field("cutoff_at", UTC_NS)
+    assert result["cutoff_at"].cast(pa.int64()).to_pylist() == [T + i for i in (1, 3, 1, 4)]
+    assert result["value"].to_pylist() == [5, 30, None, 20]
+    assert result["available_at"].cast(pa.int64()).to_pylist() == [T + 1, T + 2, None, T + 2]
+    assert result["observation_date"].to_pylist() == [_day(8), _day(8), None, _day(8)]
+    market = data.join_point_in_time(
+        decisions, versions, feature_columns=["value"], cutoff_by=["trade_date"], max_age_days=0
+    )
+    assert market["value"].to_pylist() == [5, None, None, None]
+
+
+def test_group_cutoff_empty_inputs_and_opt_in_output_name(inputs):
+    decisions, versions = inputs
+    old = decisions.append_column("cutoff_at", pa.array(["keep"]))
+    default = data.join_point_in_time(old, versions, feature_columns=["value"])
+    assert default["cutoff_at"].equals(old["cutoff_at"])
+    assert default.equals(
+        data.join_point_in_time(old, versions, feature_columns=["value"], cutoff_by=None)
+    )
+    options = dict(feature_columns=["value"], cutoff_by=["trade_date"])
+    empty = data.join_point_in_time(decisions.slice(0, 0), versions, **options)
+    misses = data.join_point_in_time(decisions, versions.slice(0, 0), **options)
+    assert empty.schema == misses.schema and not empty.num_rows
+    assert misses["cutoff_at"].to_pylist() == [_instant(8, 9)]
+    assert all(col.null_count == 1 for col in misses.columns[-4:-1])
+    with pytest.raises(ValueError, match="cutoff_at"):
+        data.join_point_in_time(old, versions, **options)
+    with pytest.raises(ValueError, match="cutoff_at"):
+        data.join_point_in_time(
+            decisions,
+            versions.rename_columns([*versions.column_names[:-1], "cutoff_at"]),
+            feature_columns=["cutoff_at"],
+            cutoff_by=["trade_date"],
+        )
+    ambiguous = decisions.append_column("sector", pa.array([1])).append_column(
+        "sector", pa.array([2])
+    )
+    with pytest.raises(ValueError, match="sector"):
+        data.join_point_in_time(
+            ambiguous, versions, feature_columns=["value"], cutoff_by=["trade_date", "sector"]
+        )
+
+
+@pytest.mark.parametrize(
+    "keys",
+    ["trade_date", [], ["code"], ["trade_date"] * 2, ["trade_date", ""], ["trade_date", "missing"]],
+)
+def test_group_cutoff_rejects_invalid_keys(inputs, keys):
+    with pytest.raises(ValueError, match="cutoff_by"):
+        data.join_point_in_time(*inputs, feature_columns=["value"], cutoff_by=keys)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        pa.array([""]),
+        pa.array([np.nan]),
+        pa.array([[1]]),
+        pa.DictionaryArray.from_arrays([1], ["S", None]),
+    ],
+)
+def test_group_cutoff_rejects_invalid_sector_values(inputs, values):
+    decisions, versions = inputs
+    with pytest.raises(ValueError, match="sector"):
+        data.join_point_in_time(
+            decisions.append_column("sector", values),
+            versions,
+            feature_columns=["value"],
+            cutoff_by=["trade_date", "sector"],
+        )
+
+
 @pytest.mark.parametrize("nested", [False, True], ids=["dictionary", "struct"])
 def test_dictionary_features_keep_independent_batch_dictionaries(nested):
     codes = [f"A{i}" for i in range(65)]

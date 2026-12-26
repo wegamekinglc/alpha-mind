@@ -24,9 +24,12 @@ Module: `alphamind.data.arrow`
 
 See [Arrow and files](arrow-data.md) for details.
 
-`alphamind.data.join_point_in_time(decisions, versions, *, feature_columns, max_age_days=None)`
+`alphamind.data.join_point_in_time(decisions, versions, *, feature_columns, max_age_days=None, cutoff_by=None)`
 returns a `pyarrow.Table` in decision order with the selected features,
-`observation_date` and `available_at` appended. See
+`observation_date` and `available_at` appended. Each row uses its own
+`decision_at` by default. Pass a sequence of decision columns including
+`trade_date` to share each group's earliest instant and append `cutoff_at`.
+Both release and cutoff times use UTC nanoseconds. See
 [Point-in-time feature alignment](arrow-data.md#point-in-time-feature-alignment).
 
 ## Trading calendar
@@ -94,13 +97,28 @@ The range query also accepts `include_label_window=True` for both endpoints.
 | `alphamind.analysis.crosssetctions` | `cross_section_analysis`, `cs_impl` |
 | `alphamind.analysis.calculators` | `calculate_turn_over` |
 | `alphamind.analysis.riskanalysis` | `risk_analysis` with optional `return_factor_returns=True` |
-| `alphamind.analysis.reporting` | `return_report`, `portfolio_report`, `replay_predictions` |
+| `alphamind.analysis.reporting` | `return_report`, `portfolio_report`, `replay_predictions`, `intraday_period_report` |
 | `alphamind.analysis.experiments` | `compare_predictions`, `block_mean_interval`, `out_of_sample_importance` |
 | `alphamind.analysis.selection` | `compare_returns`, `probabilistic_sharpe_ratio`, `deflated_sharpe_ratio`, `probability_of_backtest_overfitting` |
 | `alphamind.analysis.perfanalysis` | `perf_attribution_by_pos`, `aggregate_attribution` |
 | `alphamind.settlement.simplesettle` | `simple_settle` |
 
 Note that `crosssetctions` is a historical spelling in the current source. See [Factor analysis](factor-analysis.md) and [Performance attribution](performance-attribution.md) for details.
+
+### Reporting
+
+These functions are also exported from `alphamind.api`.
+
+| Signature | Arrow result |
+| --- | --- |
+| `portfolio_report(positions, returns=None, *, transaction_cost_bps=0.0, schedule=None, risk_table=None, turnover_basis="snapshot")` | Dictionary of `performance` and `positions` tables for one path, plus four [attribution tables](research-validation.md#portfolio-accounting) with `risk_table` |
+| `replay_predictions(predictions, *, top_n, transaction_cost_bps=0.0, turnover_basis="snapshot")` | Dictionary of `performance` and `positions` tables for [equal-weight selections by trial and path](research-validation.md#replay-predictions-across-folds) |
+| `return_report(performance, *, source, transaction_cost_bps=0.0, schedule=None, diagnostics=None)` | [Performance table](research-validation.md#adapt-existing-performance-tables) for `"rank"`, `"strategy"` or `"intraday"` (one row per bar) |
+| `intraday_period_report(performance, fills, periods)` | [One row per mapped period](strategy-backtesting.md#intraday-period-reports) with net returns, NAV, turnover and fees |
+
+`"snapshot"` compares consecutive targets. Set `turnover_basis="drifted"`
+to [rebalance from realized holdings](research-validation.md#turnover-after-market-moves)
+over contiguous periods.
 
 ## Risk and portfolios
 

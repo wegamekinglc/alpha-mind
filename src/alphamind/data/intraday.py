@@ -28,6 +28,32 @@ def prepare_intraday_targets(data: TableInput) -> pa.Table:
     return _prepare_panel(data, "targets", TARGET_SCHEMA)
 
 
+def _intraday_column(table, name, column, *, check_finite=True):
+    array = table[column]
+    if column in ("timestamp", "signal_timestamp"):
+        if not pa.types.is_timestamp(array.type) or array.type.tz is None:
+            raise ValueError(f"{name}.{column} must be a timezone-aware Arrow timestamp")
+        return pc.cast(array, TIMESTAMP)
+    if column == "code":
+        code_type = array.type.value_type if pa.types.is_dictionary(array.type) else array.type
+        if not (pa.types.is_string(code_type) or pa.types.is_large_string(code_type)):
+            raise ValueError(f"{name}.code must contain strings")
+        codes = pc.cast(array, pa.string())
+        if codes.null_count:
+            raise ValueError(f"{name}.code contains nulls")
+        return codes
+    if not (
+        pa.types.is_floating(array.type)
+        or pa.types.is_integer(array.type)
+        or pa.types.is_decimal(array.type)
+    ):
+        raise ValueError(f"{name}.{column} must be numeric")
+    array = pc.cast(array, pa.float64())
+    if check_finite and pc.any(pc.invert(pc.is_finite(array))).as_py():
+        raise ValueError(f"{name}.{column} must be finite")
+    return array
+
+
 def _prepare_panel(data: TableInput, name: str, schema: pa.Schema) -> pa.Table:
     table = _as_table(data)
     for column in schema.names:
@@ -36,29 +62,10 @@ def _prepare_panel(data: TableInput, name: str, schema: pa.Schema) -> pa.Table:
         if table[column].null_count:
             raise ValueError(f"{name}.{column} contains nulls")
 
-    time_type = table["timestamp"].type
-    if not pa.types.is_timestamp(time_type) or time_type.tz is None:
-        raise ValueError(f"{name}.timestamp must be a timezone-aware Arrow timestamp")
-    codes = table["code"]
-    code_type = codes.type.value_type if pa.types.is_dictionary(codes.type) else codes.type
-    if not (pa.types.is_string(code_type) or pa.types.is_large_string(code_type)):
-        raise ValueError(f"{name}.code must contain strings")
-    codes = pc.cast(codes, pa.string())
-    if codes.null_count:
-        raise ValueError(f"{name}.code contains nulls")
-    values = [pc.cast(table["timestamp"], TIMESTAMP), codes]
-    for column in schema.names[len(KEYS) :]:
-        array = table[column]
-        if not (
-            pa.types.is_floating(array.type)
-            or pa.types.is_integer(array.type)
-            or pa.types.is_decimal(array.type)
-        ):
-            raise ValueError(f"{name}.{column} must be numeric")
-        array = pc.cast(array, pa.float64())
-        if pc.any(pc.invert(pc.is_finite(array))).as_py():
-            raise ValueError(f"{name}.{column} must be finite")
-        if name == "bars" and pc.any(pc.less_equal(array, 0.0)).as_py():
+    values = []
+    for column in schema.names:
+        array = _intraday_column(table, name, column)
+        if name == "bars" and column not in KEYS and pc.any(pc.less_equal(array, 0.0)).as_py():
             raise ValueError(f"{name}.{column} must be positive")
         values.append(array)
 

@@ -165,10 +165,11 @@ def diagnostics(panel, output, runs, rank, options):
         embargo=1,
         **options,
     )
-    save(
-        output / "cpcv",
-        **am.replay_predictions(paths["predictions"], top_n=TOP, transaction_cost_bps=COST),
-    )
+    # Replay whole paths so a fold boundary never resets holdings to cash.
+    replay = dict(top_n=TOP, transaction_cost_bps=COST)
+    snapshot = am.replay_predictions(paths["predictions"], **replay)
+    drifted = am.replay_predictions(paths["predictions"], turnover_basis="drifted", **replay)
+    save(output / "cpcv", **snapshot, drifted=drifted["performance"])
     events = am.meta_labels(linear, transaction_cost_bps=2 * COST)
     meta = am.run_walk_forward(
         events,

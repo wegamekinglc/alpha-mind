@@ -5,6 +5,7 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
+from alphamind.data import join_point_in_time
 from alphamind.data.transformer import Transformer
 from alphamind.formula import LAST, MA, SHIFT, CSBottomN, CSQuantiles, CSRank, CSRes
 from alphamind.utilities import decode, encode
@@ -31,6 +32,34 @@ def test_row_expressions_preserve_input_order_and_column_types():
     result = Transformer({"x": LAST("x"), "code": "code"}).transform("code", table)
 
     assert result.equals(table)
+
+
+@pytest.mark.parametrize("revision", [1.0, 20.0])
+def test_group_cutoff_keeps_early_rank_independent_of_later_revisions(revision):
+    day = dt.date(2026, 1, 5)
+    morning = dt.datetime(2026, 1, 5, 9, tzinfo=dt.timezone.utc)
+    decisions = pa.table(
+        {
+            "trade_date": [day, day],
+            "code": ["B", "A"],
+            "sector": ["S", "S"],
+            "decision_at": [morning.replace(hour=15), morning.replace(minute=30)],
+        }
+    )
+    versions = pa.table(
+        {
+            "observation_date": [day] * 3,
+            "code": ["A", "B", "B"],
+            "available_at": [morning, morning, morning.replace(hour=14)],
+            "x": [10.0, 5.0, revision],
+        }
+    )
+    joined = join_point_in_time(
+        decisions, versions, feature_columns=["x"], cutoff_by=["trade_date", "sector"]
+    )
+    panel = joined.select(["trade_date", "code", "sector", "x"]).sort_by("code")
+    result = Transformer({"rank": CSRank("x", groups="sector")}).transform("code", panel)
+    assert result["rank"].to_pylist() == [2, 1]
 
 
 @pytest.mark.parametrize(

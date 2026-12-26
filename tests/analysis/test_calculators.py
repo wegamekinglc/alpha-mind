@@ -26,6 +26,25 @@ def test_calculate_turn_over_handles_new_removed_and_changed_positions():
     np.testing.assert_allclose(result["scaled"].to_pylist(), [2.0, 1.0, 2.0])
 
 
+@pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64])
+@pytest.mark.parametrize("dictionary", [False, True])
+def test_calculate_turn_over_matches_signed_zero_across_changing_positions(dtype, dictionary):
+    first, second = dt.date(2026, 1, 5), dt.date(2026, 1, 6)
+    codes = pa.array(np.array([0.0, 1.0, 2.0, -0.0], dtype=dtype))
+    if dictionary:
+        codes = pa.DictionaryArray.from_arrays([0, 1, 2, 3], codes)
+    positions = pa.table(
+        {
+            "trade_date": [second, first, second, first],
+            "code": codes,
+            "weight": [0.75, 0.5, 0.25, 0.5],
+        }
+    )
+    # Code zero gains 0.25 while code 1 exits and code 2 enters.
+    assert calculate_turn_over(positions)["weight"].to_pylist() == [1.0, 1.0]
+    assert np.signbit(positions["code"].to_numpy()).tolist() == [False, False, False, True]
+
+
 def test_calculate_turn_over_rectangular_panel_uses_equivalent_vectorized_result():
     dates = [dt.date(2026, 1, day) for day in (5, 6, 7)]
     weights = np.array([[0.2, 0.3, 0.5], [0.1, 0.6, 0.3], [0.0, 0.5, 0.5]])
