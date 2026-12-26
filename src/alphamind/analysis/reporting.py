@@ -316,21 +316,29 @@ def intraday_period_report(
     )
 
 
-def _drift_panel(table, source, fields=(), ids=()):
-    _require_columns(table, [*ids, *_KEYS, *fields], source)
+def _portfolio_panel(table, source, drifted, fields=(), ids=()):
+    """Validate and align keys by value without changing the source table."""
+    if drifted:
+        _require_columns(table, [*ids, *_KEYS, *fields], source)
     for name in (*ids, "code"):
         original = column = table[name]
-        if pa.types.is_dictionary(column.type):
-            column = column.cast(column.type.value_type)
+        dtype = column.type.value_type if pa.types.is_dictionary(column.type) else column.type
+        if not drifted and not pa.types.is_floating(dtype):
+            continue
+        if column.type != dtype:
+            column = column.cast(dtype)
         if pa.types.is_large_string(column.type):
             # Match the UTF-8 type used by as_arrow for plain strings.
             column = column.cast(pa.string())
         if column.null_count:
             raise ValueError(f"{source} has a null key in {name}")
         if pa.types.is_floating(column.type):
-            # Arrow hashes signed zeros separately. Canonicalize before any key operation.
-            column = pc.add(column, pa.scalar(0.0, type=column.type))
-            if pc.any(pc.is_nan(column)).as_py():
+            # Arrow hashes signed zeros separately. Compare all float widths exactly
+            # in double precision, including half floats that Arrow 15 cannot cast.
+            if pa.types.is_float16(column.type):
+                column = pa.array(column.to_numpy().astype(np.float64))
+            column = pc.add(column, 0.0)
+            if drifted and pc.any(pc.is_nan(column)).as_py():
                 raise ValueError(f"{source} has a NaN key in {name}")
         if pa.types.is_string(column.type) and pc.any(pc.equal(column, "")).as_py():
             raise ValueError(f"{source} has an empty key in {name}")
@@ -339,25 +347,40 @@ def _drift_panel(table, source, fields=(), ids=()):
     # Assuming UTC on a naive timestamp retains its input unit. Align at the
     # schedule's precision for joins, then restore the decision type on output.
     dates = table["trade_date"]
-    if dates.type != _DATE:
+    if drifted and dates.type != _DATE:
         table = table.set_column(
             table.schema.get_field_index("trade_date"), "trade_date", dates.cast(_DATE)
         )
+    validate_unique_keys(table, [*ids, *_KEYS], source)
     return table
+
+
+def _cast_key(column, dtype):
+    if pa.types.is_float16(dtype):
+        return pa.array(column.to_numpy().astype(np.float16))
+    return column.cast(dtype)
 
 
 def _dictionary_key(column, dtype):
     # After sorting, a single chunk can contain more distinct keys than any input batch.
     index = dtype.index_type
     capacity = 1 << (index.bit_width - int(pa.types.is_signed_integer(index)))
+
+    def restore(encoded):
+        return pa.DictionaryArray.from_arrays(
+            encoded.indices.cast(index),
+            _cast_key(encoded.dictionary, dtype.value_type),
+            ordered=dtype.ordered,
+        )
+
     chunks = []
     for chunk in column.chunks:
         encoded = pc.dictionary_encode(chunk)
         if len(encoded.dictionary) <= capacity:
-            chunks.append(encoded.cast(dtype))
+            chunks.append(restore(encoded))
         else:
             for start in range(0, len(chunk), capacity):
-                chunks.append(pc.dictionary_encode(chunk.slice(start, capacity)).cast(dtype))
+                chunks.append(restore(pc.dictionary_encode(chunk.slice(start, capacity))))
     return pa.chunked_array(chunks, type=dtype)
 
 
@@ -371,7 +394,7 @@ def _restore_drift_keys(report, schema, ids=()):
                 if pa.types.is_dictionary(dtype):
                     column = _dictionary_key(column, dtype)
                 else:
-                    column = column.cast(dtype)
+                    column = _cast_key(column, dtype)
                 table = table.set_column(table.schema.get_field_index(key), key, column)
         report[name] = table
 
@@ -448,28 +471,26 @@ def portfolio_report(
     if turnover_basis not in ("snapshot", "drifted"):
         raise ValueError("turnover_basis must be 'snapshot' or 'drifted'")
     drifted = turnover_basis == "drifted"
-    positions = as_arrow(positions)
-    returns = positions if returns is None else as_arrow(returns)
+    original = as_arrow(positions)
+    returns = original if returns is None else as_arrow(returns)
     fields = ["dx"] + [k for k in ("label_start", "label_end_date") if k in returns.column_names]
-    if drifted:
-        key_schema = positions.schema
-        positions = _drift_panel(positions, "Holdings", ["weight"])
-        returns = _drift_panel(returns, "Returns", fields)
-        if schedule is not None:
-            schedule = as_arrow(schedule)
-            _require_columns(schedule, ["trade_date", "period_end"], "Schedule")
-            if "period_start" in schedule.column_names:
-                raise ValueError("Drifted turnover does not support a delayed period_start")
-    validate_unique_keys(positions, _KEYS, "Holdings")
-    validate_unique_keys(returns, _KEYS, "Returns")
+    positions = _portfolio_panel(original, "Holdings", drifted, ["weight"])
+    returns = _portfolio_panel(returns, "Returns", drifted, fields)
+    if drifted and schedule is not None:
+        schedule = as_arrow(schedule)
+        _require_columns(schedule, ["trade_date", "period_end"], "Schedule")
+        if "period_start" in schedule.column_names:
+            raise ValueError("Drifted turnover does not support a delayed period_start")
     if "label_start" in fields:
         returns = with_column(returns, "label_start", _time(returns, "label_start"))
     # Arrow joins cannot carry an inferred null column on a fully cash path.
     null_dx = drifted and pa.types.is_null(returns["dx"].type)
     selected = fields[1:] if null_dx else fields
-    rows = positions.select(_KEYS + ["weight"]).join(
-        returns.select(_KEYS + selected), keys=_KEYS, join_type="left outer"
-    )
+    holdings = positions.select(_KEYS + ["weight"])
+    if not drifted and pa.types.is_floating(positions["code"].type):
+        # Preserve the caller's snapshot code (including the zero sign) through sorting.
+        holdings = holdings.append_column("_snapshot_code", original["code"])
+    rows = holdings.join(returns.select(_KEYS + selected), keys=_KEYS, join_type="left outer")
     if null_dx:
         rows = rows.add_column(3, "dx", pa.nulls(len(rows)))
     rows = rows.sort_by([("trade_date", "ascending"), ("code", "ascending")])
@@ -515,13 +536,18 @@ def portfolio_report(
         if not pc.all(matches).as_py():
             raise ValueError(f"Held and regression {label} values must match {field}")
     gross = np.add.reduceat(contributions, offsets)
+    output = rows
     if drifted:
         _check_drift_windows(windows, rows, held if risk_table is None else None)
         turnover = _drifted_turnover(
             rows, offsets, weights, log_returns, gross, transaction_cost_bps
         )
     else:
-        turnover = column_values(calculate_turn_over(rows.select(_KEYS + ["weight"])), "weight")
+        if "_snapshot_code" in rows.column_names:
+            output = rows.set_column(1, "code", rows["_snapshot_code"]).drop(["_snapshot_code"])
+        # Keep the original snapshot calculation for previously supported float codes.
+        targets = output if original["code"].type in (pa.float32(), pa.float64()) else rows
+        turnover = column_values(calculate_turn_over(targets.select(_KEYS + ["weight"])), "weight")
     performance = _ledger(
         windows,
         gross,
@@ -529,15 +555,12 @@ def portfolio_report(
         np.add.reduceat(np.abs(weights), offsets),
         transaction_cost_bps,
     )
-    result = {"performance": performance, "positions": rows}
+    result = {"performance": performance, "positions": output}
     if drifted:
-        _restore_drift_keys(result, key_schema)
+        _restore_drift_keys(result, original.schema)
     if risk_table is None:
         return result
-    risks = as_arrow(risk_table)
-    if drifted:
-        risks = _drift_panel(risks, "Risks")
-    validate_unique_keys(risks, _KEYS, "Risks")
+    risks = _portfolio_panel(as_arrow(risk_table), "Risks", drifted)
     factors = [c for c in risks.column_names if c not in _KEYS]
     if not factors or set(factors) & {"fees", "idiosyncratic"}:
         raise ValueError("Provide named risk columns distinct from attribution components")
@@ -558,6 +581,8 @@ def portfolio_report(
     total = to_numpy(attribution, ["idiosyncratic"] + factors + ["fees"]).sum(axis=1)
     if not np.allclose(total, column_values(performance, "net_return"), rtol=1e-9, atol=1e-12):
         raise ValueError("Attribution does not reconcile to net returns")
+    if pa.types.is_floating(rows["code"].type):
+        security = security.set_column(1, "code", result["positions"]["code"])
     result.update(
         security=security, exposures=exposures, factor_returns=coefficients, attribution=attribution
     )
@@ -578,13 +603,15 @@ def replay_predictions(
     top_n = _count(top_n, "top_n")
     table = as_arrow(predictions)
     ids = [name for name in ("trial_id", "path_id") if name in table.column_names]
-    if turnover_basis == "drifted":
+    drifted = turnover_basis == "drifted"
+    fields = ["prediction", "dx", "label_end_date"]
+    if "label_start" in table.column_names:
+        fields.append("label_start")
+    # Snapshot ranking retains the original values, including the first path ID's zero sign.
+    checked = _portfolio_panel(table, "Predictions", drifted, fields, ids)
+    if drifted:
         key_schema = table.schema
-        fields = ["prediction", "dx", "label_end_date"]
-        if "label_start" in table.column_names:
-            fields.append("label_start")
-        table = _drift_panel(table, "Predictions", fields, ids).select(ids + _KEYS + fields)
-    validate_unique_keys(table, ids + _KEYS, "Predictions")
+        table = checked.select(ids + _KEYS + fields)
     if not table.num_rows:
         raise ValueError("Ranking requires predictions")
     order = [(name, "ascending") for name in ids + ["trade_date"]]
@@ -614,6 +641,6 @@ def replay_predictions(
                 rows = rows.append_column(key, pa.repeat(path[key][0], rows.num_rows))
             pieces[name].append(rows)
     result = {name: pa.concat_tables(rows) for name, rows in pieces.items()}
-    if turnover_basis == "drifted":
+    if drifted:
         _restore_drift_keys(result, key_schema, ids)
     return result
