@@ -128,7 +128,7 @@ One-time setup:
 
 For each release:
 
-1. Update `project.version` in `pyproject.toml` and `__version__` in `src/alphamind/__init__.py` to the same final `X.Y.Z` version.
+1. Set `project.version` in `pyproject.toml` and `__version__` in `src/alphamind/__init__.py` to the same final version (`X.Y.Z` or `X.Y.Z.N`). Run `uv lock` to update the project version in `uv.lock`.
 2. Run the full tests and validate a local build:
 
    ```bash
@@ -137,11 +137,12 @@ For each release:
    uv run python scripts/verify_release.py --dist-dir dist
    ```
 
-3. Merge the release commit into `master` and push it. The release tag must be annotated and point to the current remote master head:
+3. After merging and pushing the release, verify that your clean checkout is at the current remote `master` head. Create an annotated tag there using the validated version.
 
    ```bash
-   git tag -a alpha-mind-vX.Y.Z <release-commit> -m "alpha-mind X.Y.Z"
-   git push origin alpha-mind-vX.Y.Z
+   version=$(uv run --frozen python scripts/verify_release.py --version-only) &&
+     git tag -a "alpha-mind-v$version" HEAD -m "alpha-mind $version" &&
+     git push origin "refs/tags/alpha-mind-v$version"
    ```
 
 4. Watch the **PyPI release** workflow. The tag job publishes only after all validation and installation tests pass.

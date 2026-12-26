@@ -1,6 +1,9 @@
 # Alpha-Mind Documentation
 
-This documentation describes the current `2026.11.27.1` API. All examples use Arrow as the tabular-data boundary. A complete runnable example is available in [`examples/parquet_demo`](../examples/parquet_demo/README.md).
+These guides describe the code in this checkout. For a published release,
+read the guides at its Git tag. Follow [Setup](setup.md#clone-and-install)
+to run the Arrow examples and the [Parquet demo](../examples/parquet_demo/README.md)
+from source.
 
 ## Getting started
 

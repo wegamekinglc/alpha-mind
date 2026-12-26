@@ -10,7 +10,18 @@ PostgreSQL, or ClickHouse. See [Intraday bar backtesting](#intraday-bar-backtest
 
 ## Database strategy
 
-For this MySQL example, set `DB_VENDOR=mysql` and `ALPHAMIND_MYSQL_URI` before starting Python. The database must contain the research tables and history used by the selected universe and model.
+Set `ALPHAMIND_MYSQL_URI` to a populated MySQL research database. Before
+starting Python, select the backend and make the `EMA5D` column available
+to the engines created by both `Strategy` and `DataMeta`.
+
+```bash
+export DB_VENDOR=mysql
+export FACTOR_TABLES=factor_momentum
+```
+
+The [factor table](databases.md#factor-and-market-data-queries) must cover
+the training history before the first decision. Include market observations
+beyond the last decision to settle its forward returns.
 
 ```python
 import os
@@ -46,7 +57,7 @@ strategy = Strategy(
     start_date="2025-01-01",
     end_date="2025-12-31",
     freq="5b",
-    benchmark=905,
+    benchmark=300,
     industry_cat="sw",
     industry_level=1,
 )
@@ -66,6 +77,12 @@ setting = RunningSetting(
 )
 returns, positions, diagnostics = strategy.run(setting, return_diagnostics=True)
 ```
+
+The example pairs the `hs300` universe with benchmark `300`. The `total`
+constraint fixes the portfolio's weight sum to the benchmark weight present
+among the candidates. Check that these weights sum to one on each decision
+date for a fully invested portfolio. At a 2% cap this requires at least 50
+eligible securities.
 
 `Strategy` and `DataMeta` use the shared `SqlEngine` import. PostgreSQL is the default and `DB_VENDOR=mysql` selects MySQL. Use a matching data-source URI, industry category, and benchmark identifier for the selected backend. See [Databases](databases.md#selecting-a-backend).
 
@@ -100,14 +117,27 @@ the client.
 | --- | --- |
 | `lbound` / `ubound` | Global values or per-code bound dictionaries; dictionaries support an `other` default |
 | `weights_bandwidth` | Generate lower and upper bounds around benchmark weights |
-| `bounds` | Box-constraint definitions used by `LinearConstraints` |
-| `rebalance_method` | `risk_neutral`, `rank`, `long_short`, `mean_variance`, `target_vol` |
+| `bounds` | [Box constraints](portfolio-construction.md#box-and-linear-constraints) keyed by exposure name. With the default policy (`on_infeasible=None`), omitting `bounds` raises `TypeError` at the first decision, even for long-short runs. |
+| `rebalance_method` | `risk_neutral`, `long_short` (`ls`), `mean_variance` (`mv`), `target_vol` (`tv`) |
 | `executor` | Defaults to `NaiveExecutor`. Assign a replacement to `setting.executor` before calling `run` |
 | `turn_over_target` | L1 turnover cap for risk-neutral rebalancing with previous holdings. With the default policy it covers the current candidate set. With an explicit policy it covers the whole portfolio. |
 | `on_infeasible` | `"raise"`, `"relax_turnover"`, or `None` for the historical fallback |
 | `target_vol` | Supply a nonnegative active-volatility target when selecting `target_vol` |
 
-For ranked construction, call `er_portfolio_analysis` directly with `use_rank`. The strategy does not forward this parameter. Mean-variance and target-volatility methods use the factor risk model fetched through `DataMeta.risk_model`.
+To run `risk_neutral` or `long_short` (`ls`) without exposure limits, pass
+`bounds={}`.
+
+With the locked dependencies on Python 3.9 (CVXPY 1.7.2) and 3.10 (CVXPY
+1.7.5), `mean_variance` (`mv`) and `target_vol` (`tv`) require at least one
+bound matching an exposure column. An empty mapping or one with no matching
+names raises `ValueError: Invalid dimensions (0,).` at the first decision.
+Use the `total` bound above only if the portfolio should match the sum of
+the candidates' benchmark weights.
+
+For ranked construction, call [`er_portfolio_analysis`](factor-analysis.md#factor-combination-analysis)
+with `method="rank"`, `use_rank` and a benchmark. `Strategy.run` does not
+forward the required `use_rank` option. Mean-variance and target-volatility
+methods use the factor risk model fetched through `DataMeta.risk_model`.
 
 `Strategy.run` accepts individual executors and `ExecutionPipeline`.
 

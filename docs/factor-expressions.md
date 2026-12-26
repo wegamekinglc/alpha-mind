@@ -30,7 +30,7 @@ result = transformer.transform("code", source)
 assert result["lag_1"].to_pylist() == [None, None, 10.0, 20.0]
 ```
 
-`factor_pool` may also be a single string, expression, list, or tuple. For a dictionary, keys are output names and values are expressions or raw column names. `transformer.names` is sorted by output name, and `transformer.dependency` lists the required input columns.
+`Transformer(expressions)` also accepts a single string, expression, list, or tuple. For a dictionary, keys are output names and values are expressions or raw column names. `transformer.names` is sorted by output name, and `transformer.dependency` lists the required input columns.
 
 ## Expression catalog
 
@@ -41,10 +41,10 @@ assert result["lag_1"].to_pylist() == [None, None, 10.0, 20.0]
 | Rolling windows | `MA`, `STD`, `SUM`, `MAX`, `MIN` | Arguments are `(window, x)`; incomplete windows produce null |
 | Exponential window | `EMA(window, x)` | Both span and minimum window are `window` |
 | Technical indicator | `MACD(x, short=12, long=26)` | `short` must be less than `long` |
-| Cross-sectional rank | `CSRank(x, groups=None)` | Rank within each trading day |
+| Cross-sectional rank | `CSRank(x, groups=None)` | One-based rank within each trading day and group |
 | Cross-sectional percentile | `CSQuantiles(x, groups=None)` | Returns a percentile, not a bucket number |
 | Cross-sectional residual | `CSRes(x, risk, groups=None)` | Regress on risk exposures and return residuals |
-| Cross-sectional top/bottom | `CSTopN(x, n, groups=None)`, `CSBottomN` | Select the first or last N items within each trading day |
+| Cross-sectional top/bottom | `CSTopN(x, n, groups=None)`, `CSBottomN(x, n, groups=None)` | Return Boolean indicators for the highest or lowest N values per trading day and group |
 
 ## Arithmetic composition
 
@@ -52,8 +52,9 @@ Expressions support `+`, `-`, `*`, `/`, `**`, `^`, and unary negation. `^` also 
 
 ```python
 from alphamind.formula import LAST, MA, SHIFT
+from alphamind.formula.expressions import Literal
 
-spread = LAST("close") / MA(20, "close") - 1.0
+spread = LAST("close") / MA(20, "close") - Literal(1.0)
 acceleration = MA(5, "close") - SHIFT(MA(5, "close"), 1)
 composite = 0.6 * LAST("momentum") + 0.4 * LAST("value")
 ```

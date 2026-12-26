@@ -15,12 +15,22 @@ Names are converted to lowercase and mapped to identically named columns in the 
 
 ## Querying codes and panels
 
+Set `ALPHAMIND_POSTGRES_URI` to the [PostgreSQL database](databases.md#mysql-and-postgresql)
+with `factor_momentum` and use `datetime` trading keys. The MySQL engine
+also requires `flag = 1` on membership rows.
+
 ```python
-codes = engine.fetch_codes("2026-01-06", hs300)
+import os
+from datetime import datetime
+
+from alphamind.data.engines.sqlengine.postgres import SqlEngine
+
+engine = SqlEngine(os.environ["ALPHAMIND_POSTGRES_URI"], factor_tables=["factor_momentum"])
+codes = engine.fetch_codes(datetime(2026, 1, 6), hs300)
 panel = engine.fetch_codes_range(
     hs300,
-    start_date="2026-01-01",
-    end_date="2026-03-31",
+    start_date=datetime(2026, 1, 1),
+    end_date=datetime(2026, 3, 31),
 )
 ```
 
@@ -54,18 +64,26 @@ The description contains the node type, name, or left and right child nodes and 
 
 ## Combining universe, factor, and return queries
 
+Use [`CSRank`](factor-expressions.md#cross-sectional-groups) to rank
+`EMA5D` among each day's members. A string value in the factor dictionary
+would only copy the source column under the output name.
+
 ```python
+from alphamind.formula import CSRank
+
+dates = [datetime(2026, 1, 5), datetime(2026, 1, 6)]
 factors = engine.fetch_factor_range(
     hs300,
-    {"rank": "EMA5D"},
-    dates=["2026-01-05", "2026-01-06"],
+    {"rank": CSRank("EMA5D")},
+    dates=dates,
 )
 returns = engine.fetch_dx_return_range(
     hs300,
-    dates=["2026-01-05", "2026-01-06"],
+    dates=dates,
     horizon=1,
     offset=1,
 )
+engine.close()
 ```
 
 The engine queries the universe first, then restricts market, industry, benchmark, and risk data. When a local Parquet workflow has no SQL Universe table, filter Arrow tables directly; there is no need to emulate a database universe for local research.

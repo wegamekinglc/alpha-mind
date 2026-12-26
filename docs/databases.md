@@ -6,6 +6,14 @@ The MySQL and PostgreSQL engines use ConnectorX for Arrow reads and SQLAlchemy f
 
 ### MySQL and PostgreSQL
 
+Choose the engine for your backend. The factor examples use a populated
+`factor_momentum` table containing `EMA5D`. MySQL includes this table in
+its models. PostgreSQL reflects it from the database when constructing the
+engine, so create it before running the factor examples. For basic queries
+without this table, pass `factor_tables=[]` to ignore `FACTOR_TABLES`.
+Omitting the argument makes the engine read that environment variable
+and can raise `NoSuchTableError` if it names a missing table.
+
 ```python
 from alphamind.data.engines.sqlengine.mysql import SqlEngine as MySQLEngine
 from alphamind.data.engines.sqlengine.postgres import SqlEngine as PostgresEngine
@@ -20,7 +28,7 @@ postgres = PostgresEngine(postgres_url, factor_tables=["factor_momentum"])
 `alphamind.data.engines.sqlengine.SqlEngine` defaults to PostgreSQL. Set `DB_VENDOR=mysql` before starting Python to select MySQL for that import. The backend-specific imports select the backend directly. Engines support context management and release their connection pools on exit:
 
 ```python
-with PostgresEngine(postgres_url) as engine:
+with PostgresEngine(postgres_url, factor_tables=[]) as engine:
     meta = engine.fetch_factors_meta()
 ```
 
@@ -56,7 +64,7 @@ MySQL models are located in `alphamind.data.dbmodel.models.mysql`, and PostgreSQ
 | Intraday market bars and portfolio targets | `IntradayBar`, `IntradayTarget` |
 | Index constituents and weights | `IndexComponent`; MySQL also has `IndexWeight` |
 | Universes | `Universe` |
-| Industries | `Industry`; MySQL uses the `SwIndustryDaily` mapping |
+| Industries | `Industry` maps to `industry` in PostgreSQL and `sw_industry_daily` in MySQL |
 | Factor and risk metadata | `FactorMaster`, `RiskMaster` |
 | Risk exposures | `RiskExposure` |
 | Factor covariance | `RiskCovDay`, `RiskCovShort`, `RiskCovLong` |
@@ -65,7 +73,11 @@ MySQL models are located in `alphamind.data.dbmodel.models.mysql`, and PostgreSQ
 | Risk and idiosyncratic returns | `RiskReturn`, `SpecificReturn` |
 | MySQL extended factors | `FactorMomentum`, `FactorValuationEstimation`, `FactorVolatilityValue` |
 
-PostgreSQL market-data `chgPct` values use decimal returns, while MySQL models use percentages; the engines handle them differently when generating logarithmic returns. Industry-classification identifiers also differ by backend: PostgreSQL supports `sw`, `sw_adj`, `zz`, `dx`, and `zjh`; MySQL supports `sw`, `zz`, `zx`, and `zjh`.
+PostgreSQL market-data `chgPct` values use decimal returns and MySQL uses
+percentages. The engines account for these units when generating log returns.
+PostgreSQL filters industry rows by `category` (`sw`, `sw_adj`, `zz`, `dx` or
+`zjh`). The MySQL mapping reads the Shenwan table directly and ignores
+`category`. Both engines use `level` to select the classification columns.
 
 ## Initializing schemas
 
@@ -147,14 +159,21 @@ Use `run_sql_intraday_backtest` to fetch both tables and replay them. See [Intra
 
 ## Factor and market-data queries
 
+The next three examples share the `postgres` engine from
+[Selecting a backend](#mysql-and-postgresql). Use midnight `datetime` values
+for the PostgreSQL model's trading timestamps. Supply enough earlier rows
+for the rolling mean and later rows for the forward returns.
+
 ```python
+from datetime import datetime
+
 from alphamind.data.engines.universe import Universe
 from alphamind.formula import MA, SHIFT, CSRank
 
 universe = Universe("hs300")
-ref_date = "2026-01-06"
-codes = engine.fetch_codes(ref_date, universe)
-factors = engine.fetch_factor(
+ref_date = datetime(2026, 1, 6)
+codes = postgres.fetch_codes(ref_date, universe)
+factors = postgres.fetch_factor(
     ref_date,
     {
         "lag": SHIFT("EMA5D", 1),
@@ -164,10 +183,14 @@ factors = engine.fetch_factor(
     codes,
     warm_start=5,
 )
-returns = engine.fetch_dx_return(ref_date, codes, horizon=1, offset=1)
+returns = postgres.fetch_dx_return(ref_date, codes, horizon=0, offset=0)
 ```
 
-`factor_tables` declares additional factor tables; a comma-separated `FACTOR_TABLES` environment variable can also be used. Market-data and risk-exposure tables are automatically included as factor sources. An error is raised when an expression dependency cannot be found.
+The engine reads the comma-separated `FACTOR_TABLES` environment variable
+when `factor_tables` is omitted. An explicit list takes precedence, including
+`[]` for no additional tables. Market and risk-exposure tables are always
+available as factor sources. An unresolved expression dependency raises
+`ValueError`.
 
 Common queries:
 
@@ -192,9 +215,9 @@ Raw lookbacks can use observations before entry within the requested date range.
 ### Forward return window end dates
 
 ```python
-labels = engine.fetch_dx_return_range(
+labels = postgres.fetch_dx_return_range(
     universe,
-    dates=["2026-01-05", "2026-01-06"],
+    dates=[datetime(2026, 1, 5), ref_date],
     horizon=1,
     offset=1,
     include_label_end_date=True,
@@ -208,7 +231,7 @@ flag for absolute security returns. Combining it with a non-null `benchmark`
 raises `ValueError`.
 
 For one decision date and an explicit list of codes, use
-`engine.fetch_dx_return(ref_date, codes, include_label_end_date=True)`.
+`postgres.fetch_dx_return(ref_date, codes, include_label_end_date=True)`.
 This adds the same end date to the default `code` and `dx` columns. It also
 works for holdings that have left the current universe.
 
@@ -231,19 +254,21 @@ windows. The label's publication time can be supplied separately in the panel.
 ## Risk models and data packages
 
 ```python
-risk, covariance, exposure = engine.fetch_risk_model(
+risk, covariance, exposure = postgres.fetch_risk_model(
     ref_date,
     codes,
     risk_model="short",
     model_type="factor",
 )
-package = engine.fetch_data(
+package = postgres.fetch_data(
     ref_date,
     {"rank": CSRank("EMA5D")},
     codes,
     benchmark=300,
     risk_model="short",
+    industry="sw_adj",
 )
+postgres.close()
 ```
 
 `risk_model` may be `day`, `short`, or `long`. For a single date, `model_type="factor"` returns `(model, covariance, exposure)`. The `FactorRiskModel` uses decimal variances. The two Arrow tables contain the database values.
