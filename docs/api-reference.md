@@ -46,7 +46,8 @@ See [Trading calendars and rebalancing schedules](calendar.md) for details.
 | Module | API |
 | --- | --- |
 | `alphamind.data.transformer` | `Transformer`, `factor_translator` |
-| `alphamind.formula` | `Expression`, `Literal`, `LAST`, `SHIFT`, `MA`, `STD`, `SUM`, `MAX`, `MIN`, `EMA`, `MACD` |
+| `alphamind.formula` | `Expression`, `LAST`, `SHIFT`, `MA`, `STD`, `SUM`, `MAX`, `MIN`, `EMA`, `MACD` |
+| `alphamind.formula.expressions` | `Literal` |
 | `alphamind.formula` | `CSRank`, `CSQuantiles`, `CSRes`, `CSTopN`, `CSBottomN` |
 | `alphamind.formula` | `encode_formula`, `decode_formula` |
 | `alphamind.data.processing` | `factor_processing` |
@@ -120,15 +121,17 @@ Note that `crosssetctions` is a historical spelling in the current source. See [
 
 ## Execution
 
-Module: `alphamind.execution`
+| Module | API |
+| --- | --- |
+| `alphamind.execution.baseexecutor` | `ExecutorBase` defines the execution interface and computes turnover |
+| `alphamind.execution.naiveexecutor` | `NaiveExecutor` accepts complete targets |
+| `alphamind.execution.thresholdexecutor` | `ThresholdExecutor` applies an absolute or relative turnover threshold |
+| `alphamind.execution.targetvolexecutor` | `TargetVolExecutor` scales weights using a historical return window |
+| `alphamind.execution.pipeline` | `ExecutionPipeline` chains executors and synchronizes holdings |
 
-- `ExecutorBase`: `execute`, `set_current`, `update`, `calc_turn_over`.
-- `NaiveExecutor`: accepts complete targets.
-- `ThresholdExecutor`: executes according to absolute or relative turnover thresholds.
-- `TargetVolExecutor`: scales using a historical return window.
-- `ExecutionPipeline`: chains executors and synchronizes current holdings.
-
-See [Executors](execution.md) for details.
+`ExecutorBase` provides `execute`, `set_current`, `update` and `calc_turn_over`.
+The three concrete executors and the pipeline are also available from
+`alphamind.api`. See [Executors](execution.md) for target schemas and state updates.
 
 ## Models
 
@@ -142,7 +145,9 @@ See [Executors](execution.md) for details.
 | `alphamind.model.sampling` | `sample_uniqueness`, `sequential_bootstrap` |
 | `alphamind.model.labeling` | `triple_barrier_labels`, `meta_labels` |
 
-The common model interface is `fit(x, y)`, `predict(x)`, `score(x, y)`, and `ic(x, y)`. See [Machine learning](machine-learning.md) for details.
+Models provide `predict(x)`, `score(x, y)` and `ic(x, y)`. Trainable models
+also support `fit(x, y)`. Supply weights to
+[`ConstLinearModel`](machine-learning.md#fixed-weight-model) at construction.
 
 `fetch_predict_phase(...)` produces a
 [reference-date cross-section](machine-learning.md#prediction-at-the-reference-date).

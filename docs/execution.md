@@ -1,17 +1,27 @@
 # Executors and Execution Pipelines
 
-Executors convert target holdings into planned execution holdings. Inputs and outputs are Arrow tables containing `code` and `weight`; turnover uses the L1 weight-change convention. Turnover and code alignment are performed directly with Arrow Compute without conversion to Python lists or dictionaries.
+Executors accept an Arrow table with one `weight` per `code` and return
+`(turn_over, executed)`, a float and an Arrow table. Turnover sums absolute
+weight changes over all codes, treating absent holdings as zero. Run the
+examples in order to reuse the same target.
 
 ## NaiveExecutor
 
 ```python
+import pyarrow as pa
+
 from alphamind.execution.naiveexecutor import NaiveExecutor
 
+target = pa.table({"code": ["A", "B"], "weight": [0.6, 0.4]})
 executor = NaiveExecutor()
 turn_over, executed = executor.execute(target)
+assert turn_over == 1.0
+assert executor.execute(target)[0] == 0.0
 ```
 
-This executor always accepts the complete target holdings and returns `(turn_over, executed)` as a float and an Arrow table. Initial turnover is the sum of absolute target weights. Call `set_current` to use executed holdings as the baseline for the next execution.
+`NaiveExecutor.execute` accepts the complete target and records it as the
+baseline for the next call. Use `set_current` to seed or replace that baseline.
+The other two executors below rely on the caller or pipeline to record holdings.
 
 ## ThresholdExecutor
 
@@ -28,7 +38,9 @@ executor.set_current(executed)
 - Below the threshold, return `(0.0, current_pos)` without updating to the new target.
 - Initial execution returns the target and initial turnover; current holdings are set by the pipeline or caller.
 
-Threshold comparison uses `>=`.
+The relative threshold uses the signed sum of current weights. For a
+zero-net portfolio that threshold is zero, so even zero turnover meets it.
+Use an absolute threshold to suppress small trades in that case.
 
 ## TargetVolExecutor
 
@@ -38,6 +50,7 @@ from alphamind.execution.targetvolexecutor import TargetVolExecutor
 executor = TargetVolExecutor(window=30, target_vol=0.01)
 turn_over, executed = executor.execute(target)
 executor.set_current(executed)
+realized_return = 0.005  # Simple portfolio return after settlement.
 executor.update({"return": realized_return})
 ```
 
@@ -63,7 +76,7 @@ pipeline = ExecutionPipeline(
 )
 
 turn_over, executed = pipeline.execute(target)
-pipeline.update({"return": portfolio_return})
+pipeline.update({"return": realized_return})
 ```
 
 Execution proceeds as follows:
@@ -78,9 +91,9 @@ The pipeline calls `set_current` uniformly, so multi-executor scenarios should a
 ## Connecting to a portfolio builder
 
 ```python
-import pyarrow as pa
-
-# codes and optimized_weights must use identical ordering.
+# Replace these with the codes and weights in the builder's asset order.
+codes = ["A", "B"]
+optimized_weights = [0.3, 0.7]
 target = pa.table({"code": codes, "weight": optimized_weights})
 turn_over, executed = pipeline.execute(target)
 weights = executed["weight"].to_numpy(zero_copy_only=False)

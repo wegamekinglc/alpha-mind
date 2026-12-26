@@ -18,15 +18,21 @@ uv sync --frozen --group dev
 
 `--frozen` uses the lockfile so the environment matches the project's locked resolution. The `dev` dependency group includes pytest, pytest-cov, and Ruff.
 
-To install Alpha-Mind as a dependency of another project:
+To use a published release in another project, run `uv add alpha-mind`
+in that project. A development checkout can retain the last release's version
+string. Check the Git revision when comparing features. For example, the
+`alpha-mind-v2026.11.27.1` tag predates the `clickhouse` extra and
+`run_walk_forward`.
+
+To use this checkout with [ClickHouse](databases.md#clickhouse) from a
+neighboring uv project, run the following command in that project. Adjust
+the relative path to the clone as needed.
 
 ```bash
-uv add alpha-mind
+uv add --editable --extra clickhouse ../alpha-mind
 ```
 
-Use `uv add 'alpha-mind[clickhouse]'` to include ClickHouse support for intraday replay in another project. See [ClickHouse setup](databases.md#clickhouse).
-
-Verify the import:
+Back in the Alpha-Mind repository, verify the import.
 
 ```bash
 uv run python -c "import alphamind; print(alphamind.__version__)"

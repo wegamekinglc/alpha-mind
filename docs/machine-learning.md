@@ -31,7 +31,9 @@ model = ConstLinearModel(
 prediction = model.predict(feature_table)
 ```
 
-Weight dictionaries map keys to features and do not depend on dictionary declaration order. Fixed models do not require `fit`.
+The model looks up weights by feature name in `model.features` order.
+Call `predict` directly. Calling `fit(x, y)` on `ConstLinearModel` raises
+`NotImplementedError`.
 
 ## Training a linear regression
 
@@ -272,8 +274,11 @@ Use `warm_start` to fetch earlier observations for window expressions. With
 `fillna=True`, Arrow `null` factor values are filled using each trading
 day's factor medians. After this step, assets with any required feature
 still set to `null` or `NaN` are excluded from the prediction cross-section.
-Assets with missing requested risk exposures are also excluded. Forward
-labels are joined by `(trade_date, code)` and may be missing.
+When `neutralized_risk` is set, the engine fetches those exposures separately
+and drops rows with missing requested exposures. A factor named `BETA` can
+still be neutralized against the risk model's `BETA` column. The feature
+keeps its name and the exposure comes from the matching `(trade_date, code)`
+risk row. Forward labels use the same keys and may be missing.
 
 Risk queries receive distinct factor dates in ascending order. The reference
 date comparison respects the Arrow timestamp unit (seconds through nanoseconds)

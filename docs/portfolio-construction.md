@@ -133,12 +133,17 @@ bounds = create_box_bounds(
     u_val=[0.0, 0.05],
 )
 exposure = pa.table({"total": np.ones(n_assets), "SIZE": size})
+assert set(bounds).issubset(exposure.column_names)
 constraints = LinearConstraints(bounds, exposure, backbone=benchmark)
 lower_target, upper_target = constraints.risk_targets()
 risk_matrix = constraints.risk_exp
 ```
 
-`LinearConstraints` centers each constraint at `backbone @ exposure`. Boundary types are:
+`LinearConstraints` skips bound names absent from the exposure table.
+Check for missing columns before solving. The columns of `risk_exp` and the
+entries of both target arrays follow the matching keys in `bounds` order.
+Each constraint is centered at `backbone @ exposure`, or zero when the
+backbone is omitted.
 
 - `ABSOLUTE`: center plus a fixed offset.
 - `RELATIVE`: center multiplied by a relative proportion; the center must be nonnegative.
