@@ -15,6 +15,17 @@ _UTC_NS = pa.timestamp("ns", tz="UTC")
 _PROVENANCE = ("observation_date", "available_at")
 
 
+def _validate_names(names, option):
+    if (
+        not isinstance(names, Sequence)
+        or isinstance(names, str)
+        or not names
+        or any(not isinstance(name, str) or not name for name in names)
+        or len(set(names)) != len(names)
+    ):
+        raise ValueError(f"{option} must be an ordered sequence of distinct non-empty names")
+
+
 def _market_days(column, field):
     if pa.types.is_date32(column.type):
         return column
@@ -53,6 +64,45 @@ def _keys(table, source, day, instant):
     return pa.table(
         {"code": codes.cast(pa.large_string()), day: dates.cast(pa.int32()), instant: nanos}
     )
+
+
+def _group_key(decisions, name):
+    if decisions.schema.get_field_index(name) < 0:
+        raise ValueError(f"cutoff_by requires exactly one decisions.{name} column")
+    column = decisions[name]
+    if pa.types.is_dictionary(column.type):
+        column = column.cast(column.type.value_type)
+    if pa.types.is_nested(column.type):
+        raise ValueError(f"cutoff_by column {name} must contain groupable scalars")
+    if column.null_count:
+        raise ValueError(f"cutoff_by column {name} contains nulls")
+    if pa.types.is_floating(column.type):
+        # Arrow hashes signed zeros separately. Group equal numbers together.
+        column = pc.add(column.cast(pa.float64()), 0.0)
+        if pc.any(pc.is_nan(column)).as_py():
+            raise ValueError(f"cutoff_by column {name} contains NaN")
+    if hasattr(pa, "string_view") and column.type == pa.string_view():
+        column = column.cast(pa.large_string())
+    if pa.types.is_string(column.type) or pa.types.is_large_string(column.type):
+        if pc.any(pc.equal(column, "")).as_py():
+            raise ValueError(f"cutoff_by column {name} contains empty strings")
+    return column
+
+
+def _group_cutoffs(decisions, times, cutoff_by):
+    _validate_names(cutoff_by, "cutoff_by")
+    if "trade_date" not in cutoff_by:
+        raise ValueError("cutoff_by must include trade_date")
+    try:
+        keys = {f"key{i}": _group_key(decisions, name) for i, name in enumerate(cutoff_by)}
+        rows = pa.table({**keys, "time": times, "row": np.arange(len(decisions))})
+        groups = rows.group_by(list(keys)).aggregate([("time", "min"), ("row", "list")])
+    except pa.ArrowException as exc:
+        raise ValueError(f"Invalid cutoff_by columns {cutoff_by}: {exc}") from exc
+    # Restore the original decision order, including rows with no matching version.
+    members = groups["row_list"].combine_chunks()
+    cutoffs = pc.take(groups["time_min"], pc.list_parent_indices(members))
+    return cutoffs.take(pc.sort_indices(members.values))
 
 
 def _events(keys, is_decision):
@@ -141,24 +191,21 @@ def join_point_in_time(
     *,
     feature_columns: Sequence[str],
     max_age_days: int | None = None,
+    cutoff_by: Sequence[str] | None = None,
 ) -> pa.Table:
     """Align each decision with the most recent visible observation and its latest revision.
 
     Match on code, requiring observation_date <= trade_date and available_at <= decision_at.
     Dates must be date32 or UTC midnight labels. Event timestamps must be timezone-aware.
-    The optional age limit counts calendar days inclusively.
+    The optional age limit counts calendar days inclusively. Supply cutoff_by including
+    trade_date to use the earliest decision_at of every group as its shared cutoff.
+    Group membership must be known by that time.
 
     Preserve decision order and append the requested features, observation_date and
-    available_at from one version. Unmatched rows receive nulls in all appended columns.
+    available_at from one version, or nulls for unmatched rows. Grouped results also
+    include cutoff_at at UTC nanosecond precision, even on unmatched rows.
     """
-    if (
-        not isinstance(feature_columns, Sequence)
-        or isinstance(feature_columns, str)
-        or not feature_columns
-        or any(not isinstance(name, str) or not name for name in feature_columns)
-        or len(set(feature_columns)) != len(feature_columns)
-    ):
-        raise ValueError("feature_columns must be an ordered sequence of distinct non-empty names")
+    _validate_names(feature_columns, "feature_columns")
     if max_age_days is not None and (
         isinstance(max_age_days, (bool, np.timedelta64))
         or not isinstance(max_age_days, Integral)
@@ -181,6 +228,11 @@ def join_point_in_time(
     version_keys = _keys(versions, "versions", "observation_date", "available_at")
     validate_unique_keys(decision_keys, ["trade_date", "code"], "decisions")
     validate_unique_keys(version_keys, version_keys.column_names, "versions")
+    if cutoff_by is not None:
+        if "cutoff_at" in decisions.column_names or "cutoff_at" in feature_columns:
+            raise ValueError("cutoff_at is reserved when cutoff_by is provided")
+        cutoffs = _group_cutoffs(decisions, decision_keys["decision_at"], cutoff_by)
+        decision_keys = decision_keys.set_column(2, "decision_at", cutoffs)
     indices = _matching_rows(decision_keys, version_keys, max_age_days)
     selected = versions.select(list(feature_columns))
     selected = selected.append_column(
@@ -190,4 +242,6 @@ def join_point_in_time(
     result = decisions
     for field, column in zip(selected.schema, selected.columns):
         result = result.append_column(field.with_nullable(True), _take_column(column, indices))
+    if cutoff_by is not None:
+        result = result.append_column("cutoff_at", cutoffs.cast(_UTC_NS))
     return result

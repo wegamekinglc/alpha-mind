@@ -1,5 +1,7 @@
 """Decision-dated, cost-aware accounting for completed non-overlapping periods."""
 
+from typing import Literal, Optional
+
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -8,16 +10,39 @@ from alphamind.analysis.calculators import calculate_turn_over
 from alphamind.analysis.perfanalysis import aggregate_attribution
 from alphamind.analysis.riskanalysis import risk_analysis
 from alphamind.data.arrow import (
+    TableInput,
+    _as_table,
     as_arrow,
+    as_arrow_array,
     column_values,
     to_numpy,
     validate_unique_keys,
     with_column,
 )
+from alphamind.data.intraday import _intraday_column
+from alphamind.data.point_in_time import _market_days
 from alphamind.model.validation import _count, _time
 
 _KEYS = ["trade_date", "code"]
 _DATE = pa.timestamp("us", tz="UTC")
+_TurnoverBasis = Literal["snapshot", "drifted"]
+_PERIOD_SCHEMA = pa.schema(
+    [
+        ("trade_date", _DATE),
+        ("period_end", _DATE),
+        ("net_return", pa.float64()),
+        ("log_return", pa.float64()),
+        ("nav", pa.float64()),
+        ("turn_over", pa.float64()),
+        ("transaction_cost", pa.float64()),
+    ]
+)
+
+
+def _require_columns(table, names, source):
+    for name in names:
+        if table.schema.get_field_index(name) < 0:
+            raise ValueError(f"{source} requires exactly one {name} column")
 
 
 def _schedule(schedule, days):
@@ -147,20 +172,270 @@ def return_report(
     )
 
 
+def _report_panel(table, source, fields):
+    _require_columns(table, fields, source)
+    columns = {}
+    for name in fields:
+        field = f"{source}.{name}"
+        # Check open_nav after matching fills so errors identify the first execution.
+        if table[name].null_count and name not in ("signal_timestamp", "open_nav"):
+            raise ValueError(f"{field} contains nulls")
+        try:
+            if name in ("trade_date", "period_end"):
+                columns[name] = _market_days(table[name], field).cast(_DATE)
+            else:
+                columns[name] = _intraday_column(
+                    table, source, name, check_finite=name != "open_nav"
+                )
+        except pa.ArrowException as exc:
+            raise ValueError(f"Invalid {field}: {exc}") from exc
+    return pa.table(columns)
+
+
+def _bar_amounts(bars, fills):
+    validate_unique_keys(fills, ["timestamp", "code"], "Fills")
+    indices = pc.index_in(fills["timestamp"], value_set=bars["timestamp"])
+    if indices.null_count:
+        raise ValueError("Every fill timestamp must match a performance timestamp")
+    bar = indices.to_numpy()
+    if "signal_timestamp" in fills.column_names:
+        signals = fills["signal_timestamp"]
+        if (
+            np.any(bar == 0)
+            or not signals.equals(bars["signal_timestamp"].take(bar))
+            or not signals.equals(bars["timestamp"].take(bar - 1))
+        ):
+            raise ValueError("Fill signal_timestamp must match the preceding bar and its signal")
+
+    amounts = column_values(fills, "notional_delta")
+    fees = column_values(fills, "fee")
+    if np.any(amounts == 0) or np.any(fees < 0):
+        raise ValueError("Fills require nonzero notional_delta and nonnegative fee")
+    if "fill_price" in fills.column_names:
+        prices = column_values(fills, "fill_price")
+        if np.any(prices <= 0) or not np.allclose(
+            prices * column_values(fills, "quantity_delta"), amounts, rtol=1e-9, atol=1e-12
+        ):
+            raise ValueError("Positive fill_price times quantity_delta must match notional_delta")
+
+    opening = np.ones(len(bars))
+    if len(bar):
+        nav = column_values(fills, "open_nav")
+        first = bar.min()
+        if np.any(nav[bar == first] != 1.0):
+            timestamp = bars["timestamp"][int(first)]
+            raise ValueError(f"First fills must have open_nav equal to 1 at {timestamp}")
+        opening[bar] = nav
+        if not np.isfinite(nav).all() or np.any(nav <= 0) or np.any(opening[bar] != nav):
+            raise ValueError("Fills at each timestamp must share the same positive open_nav")
+
+    traded = np.bincount(bar, weights=np.abs(amounts), minlength=len(bars))
+    charged = np.bincount(bar, weights=fees, minlength=len(bars))
+    turnover = column_values(bars, "turn_over")
+    cost = column_values(bars, "transaction_cost")
+    # An arbitrarily small nonzero trade still has a fill. Only ratios use a tolerance.
+    if not np.array_equal(traded > 0, turnover > 0) or not np.allclose(
+        traded / opening, turnover, rtol=0, atol=1e-12
+    ):
+        raise ValueError("Bar turn_over must reconcile to its fills")
+    if np.any(cost[traded == 0] != 0) or not np.allclose(
+        charged / opening, cost, rtol=0, atol=1e-12
+    ):
+        raise ValueError("Bar transaction_cost must reconcile to its fills")
+    return traded, charged
+
+
+def intraday_period_report(
+    performance: TableInput, fills: TableInput, periods: TableInput
+) -> pa.Table:
+    """Aggregate one complete intraday replay using an explicit execution-bar calendar.
+
+    Map every timestamp to a trade_date and period_end. Net returns already include fees.
+    Sum absolute trade amounts and fees relative to each period's starting NAV. The first
+    execution opens with one unit of cash. Subsequent fills supply the opening valuation,
+    which can gap from the previous close and cannot be verified independently here.
+    """
+    performance, fills, periods = map(_as_table, (performance, fills, periods))
+    bar_fields = ["timestamp", "return", "nav", "turn_over", "transaction_cost"]
+    fill_fields = ["timestamp", "code", "notional_delta", "open_nav", "fee"]
+    if "signal_timestamp" in performance.column_names and "signal_timestamp" in fills.column_names:
+        bar_fields.append("signal_timestamp")
+        fill_fields.append("signal_timestamp")
+    if {"fill_price", "quantity_delta"}.issubset(fills.column_names):
+        fill_fields.extend(["fill_price", "quantity_delta"])
+    bars = _report_panel(performance, "performance", bar_fields)
+    fills = _report_panel(fills, "fills", fill_fields)
+    periods = _report_panel(periods, "periods", ["timestamp", "trade_date", "period_end"])
+    if pc.any(pc.less_equal(bars["return"], -1.0)).as_py():
+        raise ValueError("Each bar return must be greater than -1")
+    for name in ("turn_over", "transaction_cost"):
+        if pc.any(pc.less(bars[name], 0.0)).as_py():
+            raise ValueError(f"Bar {name} must be nonnegative")
+    bars = return_report(bars, source="intraday")
+    periods = periods.sort_by("timestamp")
+    if not bars["timestamp"].equals(periods["timestamp"]):
+        raise ValueError("Periods must match every performance timestamp exactly once")
+    traded, charged = _bar_amounts(bars, fills)
+    if not len(bars):
+        return _PERIOD_SCHEMA.empty_table()
+
+    # A change to either date starts a new window. Repeated or reversed trade dates
+    # then fail the same schedule checks used by daily reports.
+    days = column_values(periods, "trade_date")
+    ends = column_values(periods, "period_end")
+    changes = (days[1:] != days[:-1]) | (ends[1:] != ends[:-1])
+    starts = np.flatnonzero(np.r_[True, changes])
+    windows = periods.select(["trade_date", "period_end"]).take(starts)
+    windows = _schedule(windows, windows["trade_date"])
+    nav = column_values(bars, "nav")[np.r_[starts[1:], len(bars)] - 1]
+    opening = np.r_[1.0, nav[:-1]]
+    growth = nav / opening
+    return pa.Table.from_arrays(
+        [
+            windows["trade_date"],
+            windows["period_end"],
+            growth - 1.0,
+            np.log(growth),
+            nav,
+            np.add.reduceat(traded, starts) / opening,
+            np.add.reduceat(charged, starts) / opening,
+        ],
+        schema=_PERIOD_SCHEMA,
+    )
+
+
+def _drift_panel(table, source, fields=(), ids=()):
+    _require_columns(table, [*ids, *_KEYS, *fields], source)
+    for name in (*ids, "code"):
+        column = table[name]
+        if pa.types.is_dictionary(column.type):
+            column = column.cast(column.type.value_type)
+            table = table.set_column(table.schema.get_field_index(name), name, column)
+        if column.null_count:
+            raise ValueError(f"{source} has a null key in {name}")
+        if pa.types.is_floating(column.type) and pc.any(pc.is_nan(column)).as_py():
+            raise ValueError(f"{source} has a NaN key in {name}")
+        if pa.types.is_string(column.type) and pc.any(pc.equal(column, "")).as_py():
+            raise ValueError(f"{source} has an empty key in {name}")
+    # Assuming UTC on a naive timestamp retains its input unit. Align at the
+    # schedule's precision for joins, then restore the decision type on output.
+    dates = table["trade_date"]
+    if dates.type != _DATE:
+        table = table.set_column(
+            table.schema.get_field_index("trade_date"), "trade_date", dates.cast(_DATE)
+        )
+    return table
+
+
+def _restore_drift_keys(report, schema, ids=()):
+    for name, keys in (("performance", ["trade_date"]), ("positions", _KEYS)):
+        table = report[name]
+        for key in (*keys, *ids):
+            dtype = schema.field(key).type
+            column = table[key]
+            if column.type != dtype:
+                if pa.types.is_dictionary(dtype):
+                    column = pc.dictionary_encode(column)
+                table = table.set_column(table.schema.get_field_index(key), key, column.cast(dtype))
+        report[name] = table
+
+
+def _check_drift_windows(windows, rows, held):
+    ends = windows["period_end"]
+    dates = windows["trade_date"]
+    if pc.any(pc.not_equal(ends.slice(0, len(ends) - 1), dates.slice(1))).as_py():
+        raise ValueError("Drifted turnover requires period_end to equal the next trade_date")
+    if "label_start" not in rows.column_names:
+        return
+    observations = rows.select(["trade_date", "label_start"])
+    if held is not None:
+        observations = observations.filter(held)
+    starts = observations["label_start"]
+    days = observations["trade_date"]
+    if (
+        starts.null_count
+        or pc.any(pc.less_equal(starts, days)).as_py()
+        or pc.any(pc.greater(starts, pc.take(ends, pc.index_in(days, value_set=dates)))).as_py()
+    ):
+        raise ValueError("label_start must follow trade_date and be no later than period_end")
+    counts = observations.group_by("trade_date").aggregate([("label_start", "count_distinct")])
+    if pc.any(pc.greater(counts["label_start_count_distinct"], 1)).as_py():
+        raise ValueError("Held and regression rows must agree on label_start per trade_date")
+
+
+def _drifted_turnover(rows, offsets, weights, log_returns, gross, bps):
+    try:
+        bps = float(bps)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise ValueError("transaction_cost_bps must be finite and nonnegative") from exc
+    if bps < 0 or not np.isfinite(bps):
+        raise ValueError("transaction_cost_bps must be finite and nonnegative")
+    rate = bps / 10000
+    codes = pc.dictionary_encode(as_arrow_array(rows["code"]))
+    indices = codes.indices.to_numpy()
+    before = np.zeros(len(codes.dictionary))
+    previous = indices[:0]
+    turnover = np.empty(len(offsets))
+    closing = weights * np.exp(np.where(weights != 0, log_returns, 0.0))
+    for i, (start, stop) in enumerate(zip(offsets, np.r_[offsets[1:], len(rows)])):
+        current = indices[start:stop]
+        traded = np.abs(weights[start:stop] - before[current]).sum()
+        # Clear matched codes before counting sales of names absent from the new target.
+        before[current] = 0.0
+        turnover[i] = traded + np.abs(before[previous]).sum()
+        before[previous] = 0.0
+        cost = turnover[i] * rate
+        growth = 1.0 + (gross[i] - cost)
+        if cost >= 1.0 or not 0 < growth < np.inf:
+            raise ValueError("Portfolio NAV must remain finite and positive after fees and returns")
+        # Fees reduce cash and hence the denominator, leaving security values unchanged.
+        before[current] = closing[start:stop] / growth
+        previous = current
+    return turnover
+
+
 def portfolio_report(
-    positions, returns=None, *, transaction_cost_bps=0.0, schedule=None, risk_table=None
-):
-    """Reconcile executed weight snapshots against security log returns and optional risks."""
+    positions: TableInput,
+    returns: Optional[TableInput] = None,
+    *,
+    transaction_cost_bps: float = 0.0,
+    schedule: Optional[TableInput] = None,
+    risk_table: Optional[TableInput] = None,
+    turnover_basis: _TurnoverBasis = "snapshot",
+) -> dict[str, pa.Table]:
+    """Reconcile executed weight snapshots against security log returns and optional risks.
+
+    Snapshot turnover compares successive targets. Drifted turnover carries each security
+    through its realized return and accounts for fees paid out of cash. Supply complete
+    returns known at each next decision and contiguous periods without a delayed start.
+    """
+    if turnover_basis not in ("snapshot", "drifted"):
+        raise ValueError("turnover_basis must be 'snapshot' or 'drifted'")
+    drifted = turnover_basis == "drifted"
     positions = as_arrow(positions)
     returns = positions if returns is None else as_arrow(returns)
+    fields = ["dx"] + [k for k in ("label_start", "label_end_date") if k in returns.column_names]
+    if drifted:
+        key_schema = positions.schema
+        positions = _drift_panel(positions, "Holdings", ["weight"])
+        returns = _drift_panel(returns, "Returns", fields)
+        if schedule is not None:
+            schedule = as_arrow(schedule)
+            _require_columns(schedule, ["trade_date", "period_end"], "Schedule")
+            if "period_start" in schedule.column_names:
+                raise ValueError("Drifted turnover does not support a delayed period_start")
     validate_unique_keys(positions, _KEYS, "Holdings")
     validate_unique_keys(returns, _KEYS, "Returns")
-    fields = ["dx"] + [k for k in ("label_start", "label_end_date") if k in returns.column_names]
     if "label_start" in fields:
         returns = with_column(returns, "label_start", _time(returns, "label_start"))
+    # Arrow joins cannot carry an inferred null column on a fully cash path.
+    null_dx = drifted and pa.types.is_null(returns["dx"].type)
+    selected = fields[1:] if null_dx else fields
     rows = positions.select(_KEYS + ["weight"]).join(
-        returns.select(_KEYS + fields), keys=_KEYS, join_type="left outer"
+        returns.select(_KEYS + selected), keys=_KEYS, join_type="left outer"
     )
+    if null_dx:
+        rows = rows.add_column(3, "dx", pa.nulls(len(rows)))
     rows = rows.sort_by([("trade_date", "ascending"), ("code", "ascending")])
     weights = column_values(rows, "weight").astype(float)
     if not len(weights) or not np.isfinite(weights).all():
@@ -203,18 +478,29 @@ def portfolio_report(
             matches = pc.or_(matches, ~held)
         if not pc.all(matches).as_py():
             raise ValueError(f"Held and regression {label} values must match {field}")
-    turnover = calculate_turn_over(rows.select(_KEYS + ["weight"]))
+    gross = np.add.reduceat(contributions, offsets)
+    if drifted:
+        _check_drift_windows(windows, rows, held if risk_table is None else None)
+        turnover = _drifted_turnover(
+            rows, offsets, weights, log_returns, gross, transaction_cost_bps
+        )
+    else:
+        turnover = column_values(calculate_turn_over(rows.select(_KEYS + ["weight"])), "weight")
     performance = _ledger(
         windows,
-        np.add.reduceat(contributions, offsets),
-        column_values(turnover, "weight"),
+        gross,
+        turnover,
         np.add.reduceat(np.abs(weights), offsets),
         transaction_cost_bps,
     )
     result = {"performance": performance, "positions": rows}
+    if drifted:
+        _restore_drift_keys(result, key_schema)
     if risk_table is None:
         return result
     risks = as_arrow(risk_table)
+    if drifted:
+        risks = _drift_panel(risks, "Risks")
     validate_unique_keys(risks, _KEYS, "Risks")
     factors = [c for c in risks.column_names if c not in _KEYS]
     if not factors or set(factors) & {"fees", "idiosyncratic"}:
@@ -242,11 +528,26 @@ def portfolio_report(
     return result
 
 
-def replay_predictions(predictions, *, top_n, transaction_cost_bps=0.0):
-    """Replay complete paths with equal weights, ranking before observing returns."""
+def replay_predictions(
+    predictions: TableInput,
+    *,
+    top_n: int,
+    transaction_cost_bps: float = 0.0,
+    turnover_basis: _TurnoverBasis = "snapshot",
+) -> dict[str, pa.Table]:
+    """Rank before observing returns and replay each trial/path across fold boundaries.
+
+    Use turnover_basis="drifted" to rebalance from the prior realized holdings.
+    """
     top_n = _count(top_n, "top_n")
     table = as_arrow(predictions)
     ids = [name for name in ("trial_id", "path_id") if name in table.column_names]
+    if turnover_basis == "drifted":
+        key_schema = table.schema
+        fields = ["prediction", "dx", "label_end_date"]
+        if "label_start" in table.column_names:
+            fields.append("label_start")
+        table = _drift_panel(table, "Predictions", fields, ids).select(ids + _KEYS + fields)
     validate_unique_keys(table, ids + _KEYS, "Predictions")
     if not table.num_rows:
         raise ValueError("Ranking requires predictions")
@@ -269,9 +570,14 @@ def replay_predictions(predictions, *, top_n, transaction_cost_bps=0.0):
         holdings = candidates.filter(pa.array(selected)).append_column(
             "weight", pa.repeat(1.0 / top_n, len(eligible) * top_n)
         )
-        report = portfolio_report(holdings, transaction_cost_bps=transaction_cost_bps)
+        report = portfolio_report(
+            holdings, transaction_cost_bps=transaction_cost_bps, turnover_basis=turnover_basis
+        )
         for name, rows in report.items():
             for key in ids:
                 rows = rows.append_column(key, pa.repeat(path[key][0], rows.num_rows))
             pieces[name].append(rows)
-    return {name: pa.concat_tables(rows) for name, rows in pieces.items()}
+    result = {name: pa.concat_tables(rows) for name, rows in pieces.items()}
+    if turnover_basis == "drifted":
+        _restore_drift_keys(result, key_schema, ids)
+    return result

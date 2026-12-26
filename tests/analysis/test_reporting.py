@@ -211,3 +211,204 @@ def test_already_charged_rank_report_retains_gross_net_and_fee():
         api.return_report(realized.drop(["gross_return"]), source="rank")
     with pytest.raises(ValueError, match="reconcile"):
         api.return_report(realized.set_column(2, "return", pa.array([0.0, 0.0])), source="rank")
+
+
+def test_drifted_turnover_rebalances_after_returns_and_reconciles_attribution():
+    keys = {"trade_date": [day(5)] * 2 + [day(6)] * 2, "code": ["A", "B"] * 2}
+    ends = [day(6)] * 2 + [day(7)] * 2
+    positions = pa.table({**keys, "weight": [0.5] * 4})
+    returns = pa.table(
+        {**keys, "dx": np.log1p([0.2, -0.2, 0.0, 0.0]), "label_start": ends, "label_end_date": ends}
+    )
+    risks = pa.table({**keys, "BETA": [1.0, 2.0] * 2})
+    base = api.portfolio_report(positions, returns, turnover_basis="drifted")
+    np.testing.assert_allclose(base["performance"]["turn_over"], [1.0, 0.2])
+    result = api.portfolio_report(
+        positions.to_reader(),
+        returns.take([1, 3, 2, 0]).to_reader(),
+        risk_table=risks.take([3, 0, 1, 2]).to_reader(),
+        turnover_basis="drifted",
+        transaction_cost_bps=10,
+    )
+    performance = result["performance"]
+    np.testing.assert_allclose(performance["turn_over"], [1.0, 0.2 / 0.999], atol=1e-12, rtol=0)
+    np.testing.assert_allclose(performance["nav"], [0.999, 0.9988], atol=1e-12, rtol=0)
+    np.testing.assert_allclose(result["exposures"]["BETA"], [1.5, 1.5])
+    attribution = result["attribution"]
+    np.testing.assert_allclose(
+        sum(attribution[key].to_numpy() for key in ("BETA", "idiosyncratic", "fees")),
+        performance["net_return"],
+        atol=1e-12,
+        rtol=0,
+    )
+
+
+def test_drifted_replay_carries_positions_across_folds_and_resets_each_trial_and_path():
+    predictions = pa.table(
+        {
+            "trade_date": [day(5), day(6)] * 3,
+            "code": list("ABAAAB"),
+            "trial_id": ["a"] * 4 + ["b"] * 2,
+            "path_id": [0, 0, 1, 1, 0, 0],
+            "fold_id": [0, 1] * 3,
+            "prediction": [1.0] * 6,
+            "dx": [0.0] * 6,
+            "label_end_date": [day(6), day(7)] * 3,
+        }
+    ).take([4, 3, 1, 2, 5, 0])
+    options = dict(top_n=1, transaction_cost_bps=10)
+    replay = api.replay_predictions(predictions.to_reader(), turnover_basis="drifted", **options)
+    assert replay["positions"]["code"].to_pylist() == list("ABAAAB")
+    report = replay["performance"]
+    assert report["trial_id"].to_pylist() == list("aaaabb")
+    assert report["path_id"].to_pylist() == [0, 0, 1, 1, 0, 0]
+    switch = 1 + 1 / 0.999
+    np.testing.assert_allclose(report["turn_over"], [1, switch, 1, 0.001 / 0.999, 1, switch])
+    np.testing.assert_allclose(report["nav"], [0.999, 0.997001, 0.999, 0.998999, 0.999, 0.997001])
+    default = api.replay_predictions(predictions, **options)
+    snapshot = api.replay_predictions(predictions, turnover_basis="snapshot", **options)
+    assert all(default[k].equals(snapshot[k]) for k in default)
+    np.testing.assert_allclose(default["performance"]["turn_over"], [1, 2, 1, 0, 1, 2])
+    with pytest.raises(ValueError, match="duplicate"):
+        api.replay_predictions(predictions.drop(["path_id"]), turnover_basis="drifted", **options)
+
+
+@pytest.mark.parametrize("key", ["trial_id", "path_id"])
+def test_drifted_replay_rejects_nan_path_identifiers_only_in_new_mode(key):
+    _, returns, _ = inputs()
+    predictions = returns.take([1, 2]).append_column(key, pa.array([np.nan] * 2))
+    predictions = predictions.append_column("prediction", pa.array([1.0, 1.0]))
+    for options in ({}, {"turnover_basis": "snapshot"}):
+        report = api.replay_predictions(predictions, top_n=1, **options)
+        assert report["performance"]["turn_over"].to_pylist() == [1, 1]
+    with pytest.raises(ValueError, match=key):
+        api.replay_predictions(predictions, top_n=1, turnover_basis="drifted")
+
+
+def test_drifted_turnover_includes_exits_into_cash_with_missing_unheld_return():
+    positions = pa.table(
+        {
+            "trade_date": [day(5), day(6), day(7)],
+            "code": list("AAB"),
+            "weight": [1.0, 0.0, 1.0],
+            "dx": [0.0, None, 0.0],
+            "label_end_date": [day(6), day(7), day(8)],
+        }
+    )
+    report = api.portfolio_report(positions, transaction_cost_bps=10, turnover_basis="drifted")
+    np.testing.assert_allclose(report["performance"]["turn_over"], [1, 1 / 0.999, 1])
+    np.testing.assert_allclose(report["performance"]["nav"], [0.999, 0.998, 0.997002])
+    assert report["positions"]["contribution"].to_pylist() == [0.0] * 3
+
+
+def test_drifted_all_cash_accepts_null_typed_returns_without_changing_position_schema():
+    cash = pa.table(
+        {
+            "trade_date": [day(5)],
+            "code": ["A"],
+            "weight": [0.0],
+            "dx": [None],
+            "label_end_date": [day(6)],
+        }
+    )
+    result = api.portfolio_report(cash, turnover_basis="drifted")
+    assert result["positions"]["dx"].type == pa.null()
+    assert result["performance"]["nav"].to_pylist() == [1.0]
+
+
+def test_drifted_validation_does_not_change_snapshot_period_or_cost_rules():
+    positions, returns, _ = inputs()
+    gap = pa.table({"trade_date": [day(5), day(7)], "period_end": [day(6), day(8)]})
+    delayed = gap.append_column("period_start", gap["period_end"])
+    holdings = pa.table(
+        {"trade_date": gap["trade_date"], "code": ["A"] * 2, "weight": [1.0] * 2, "dx": [0.0] * 2}
+    )
+    wipe = holdings.slice(0, 1).set_column(3, "dx", pa.array([np.log(2)]))
+    split = returns.slice(0, 2).append_column("label_start", pa.array([day(6), day(7)]))
+    split = split.set_column(3, "label_end_date", pa.array([day(7)] * 2))
+    for table, kwargs, field in [
+        (holdings, dict(schedule=gap), "period_end"),
+        (holdings, dict(schedule=delayed), "period_start"),
+        (positions.slice(0, 2), dict(returns=split), "label_start"),
+        (wipe, dict(schedule=gap.slice(0, 1), transaction_cost_bps=10000), "NAV"),
+    ]:
+        default = api.portfolio_report(table, **kwargs)
+        snapshot = api.portfolio_report(table, turnover_basis="snapshot", **kwargs)
+        assert all(default[k].equals(snapshot[k]) for k in default)
+        with pytest.raises(ValueError, match=field):
+            api.portfolio_report(table, turnover_basis="drifted", **kwargs)
+
+
+def test_drifted_label_start_checks_only_held_and_regression_rows():
+    positions, returns, risk = inputs()
+    returns = returns.append_column("label_start", pa.array([day(6), day(6), None, day(7)]))
+    options = dict(turnover_basis="drifted")
+    api.portfolio_report(positions, returns, **options)
+    with pytest.raises(ValueError, match="label_start"):
+        api.portfolio_report(positions, returns, risk_table=risk, **options)
+    for start in (None, day(5), day(7)):
+        invalid = returns.set_column(4, "label_start", pa.array([start, start, None, day(7)]))
+        with pytest.raises(ValueError, match="label_start"):
+            api.portfolio_report(positions, invalid, **options)
+    with pytest.raises(ValueError, match="turnover_basis"):
+        api.portfolio_report(positions, returns, turnover_basis="other")
+    with pytest.raises(ValueError, match="turnover_basis"):
+        api.replay_predictions(
+            returns.append_column("prediction", positions["weight"]),
+            top_n=1,
+            turnover_basis="other",
+        )
+
+
+def test_drifted_keys_align_mixed_timestamp_units_and_keep_decision_precision():
+    positions, returns, risks = inputs()
+    positions = positions.set_column(
+        0, "trade_date", positions["trade_date"].cast(pa.timestamp("s"))
+    )
+    result = api.portfolio_report(
+        positions, returns, risk_table=risks.to_reader(), turnover_basis="drifted"
+    )
+    for name in ("performance", "positions"):
+        assert result[name]["trade_date"].type == pa.timestamp("s", "UTC")
+    assert result["performance"]["period_end"].type == pa.timestamp("us", "UTC")
+    np.testing.assert_allclose(result["performance"]["nav"], [1.05, 1.05 * 1.03])
+
+
+def test_drifted_invalid_fields_name_the_key_or_column():
+    positions, returns, risks = inputs()
+    options = dict(turnover_basis="drifted")
+    with pytest.raises(ValueError, match="code"):
+        api.portfolio_report(positions, returns, risk_table=risks.drop(["code"]), **options)
+    with pytest.raises(ValueError, match="label_end_date"):
+        api.portfolio_report(
+            positions, returns.append_column("label_end_date", returns["label_end_date"]), **options
+        )
+    with pytest.raises(ValueError, match="code"):
+        api.portfolio_report(
+            positions.set_column(1, "code", pa.array(["", "B", "B", "C"])), returns, **options
+        )
+    for bps in (None, -1, np.inf, np.nan):
+        with pytest.raises(ValueError, match="transaction_cost_bps"):
+            api.portfolio_report(positions, returns, transaction_cost_bps=bps, **options)
+
+
+def test_drifted_replay_ranks_by_key_values_and_preserves_arrow_key_types():
+    _, returns, _ = inputs()
+    predictions = returns.set_column(0, "trade_date", returns["trade_date"].cast(pa.timestamp("s")))
+    predictions = predictions.set_column(
+        1, "code", pa.DictionaryArray.from_arrays([0, 1, 2, 3], ["A", "B", "B", "C"])
+    )
+    predictions = predictions.append_column("trial_id", pa.array(["T"] * 4).dictionary_encode())
+    predictions = predictions.append_column("prediction", pa.array([0.0, 2.0, 1.0, 1.0]))
+    predictions = predictions.append_column("weight", pa.array([0.25] * 4))
+    report = api.replay_predictions(
+        predictions.take([3, 1, 0, 2]), top_n=1, turnover_basis="drifted"
+    )
+    holdings = report["positions"]
+    assert holdings["code"].type == predictions["code"].type
+    assert holdings["code"].to_pylist() == ["B", "B"]
+    assert holdings["weight"].to_pylist() == [1.0, 1.0]
+    for table in report.values():
+        assert table["trade_date"].type == pa.timestamp("s", "UTC")
+        assert table["trial_id"].type == predictions["trial_id"].type
+        assert table["trial_id"].to_pylist() == ["T", "T"]
