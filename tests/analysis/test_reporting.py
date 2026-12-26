@@ -477,6 +477,43 @@ def test_snapshot_preserves_valid_signed_zero_keys_across_folds():
         assert np.signbit(report["positions"]["code"].to_numpy()).tolist() == [True, False]
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("options", [{}, {"turnover_basis": "snapshot"}])
+@pytest.mark.parametrize("source", ["separate", "replay"])
+@pytest.mark.parametrize("first,second", [(0.0, 0.0), (-0.0, 0.0), (0.0, -0.0)])
+def test_snapshot_retains_zero_code_when_another_security_is_replaced(
+    dtype, options, source, first, second
+):
+    returns = pa.table(
+        {
+            "trade_date": [day(5)] * 2 + [day(6)] * 2,
+            "code": np.array([0.0, 1.0, 0.0, 2.0], dtype=dtype),
+            "label_end_date": [day(6)] * 2 + [day(7)] * 2,
+            "dx": [0.0] * 4,
+        }
+    )
+    codes = np.array([first, 1.0, second, 2.0], dtype=dtype)
+    panel = returns.set_column(1, "code", pa.array(codes))
+    order = [3, 1, 2, 0]
+    fees = dict(transaction_cost_bps=10, **options)
+    if source == "separate":
+        targets = panel.select(["trade_date", "code"]).append_column("weight", pa.array([0.5] * 4))
+        report = api.portfolio_report(targets.take(order), returns.take([2, 0, 3, 1]), **fees)
+    else:
+        scores = panel.append_column("prediction", pa.array([1.0] * 4))
+        scores = scores.append_column("fold_id", pa.array([0, 0, 1, 1]))
+        report = api.replay_predictions(scores.take(order), top_n=2, **fees)
+
+    actual = report["positions"]["code"]
+    assert actual.type == panel["code"].type
+    assert actual.to_numpy().tobytes() == codes.tobytes()
+    # Keep half in code zero, sell half in code 1 and buy half in code 2.
+    book = report["performance"]
+    np.testing.assert_allclose(book["turn_over"], [1.0, 1.0], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(book["transaction_cost"], [0.001, 0.001], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(book["nav"], [0.999, 0.998001], rtol=0, atol=1e-12)
+
+
 def test_snapshot_preserves_label_precision_when_aligning_float_codes():
     ends = pa.array([day(6), day(7)]).cast(pa.timestamp("s"))
     panel = _daily_panel([-0.0, 0.0], weight=[1.0, 1.0], label_end_date=ends)

@@ -7,7 +7,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from alphamind.analysis.calculators import calculate_turn_over
+from alphamind.analysis.calculators import _normalize_float_key, calculate_turn_over
 from alphamind.analysis.perfanalysis import aggregate_attribution
 from alphamind.analysis.riskanalysis import risk_analysis
 from alphamind.data.arrow import (
@@ -321,25 +321,19 @@ def _portfolio_panel(table, source, drifted, fields=(), ids=()):
     if drifted:
         _require_columns(table, [*ids, *_KEYS, *fields], source)
     for name in (*ids, "code"):
-        original = column = table[name]
-        dtype = column.type.value_type if pa.types.is_dictionary(column.type) else column.type
-        if not drifted and not pa.types.is_floating(dtype):
+        original = table[name]
+        column = _normalize_float_key(original)
+        if not drifted and column is original:
             continue
-        if column.type != dtype:
-            column = column.cast(dtype)
+        if pa.types.is_dictionary(column.type):
+            column = column.cast(column.type.value_type)
         if pa.types.is_large_string(column.type):
             # Match the UTF-8 type used by as_arrow for plain strings.
             column = column.cast(pa.string())
         if column.null_count:
             raise ValueError(f"{source} has a null key in {name}")
-        if pa.types.is_floating(column.type):
-            # Arrow hashes signed zeros separately. Compare all float widths exactly
-            # in double precision, including half floats that Arrow 15 cannot cast.
-            if pa.types.is_float16(column.type):
-                column = pa.array(column.to_numpy().astype(np.float64))
-            column = pc.add(column, 0.0)
-            if drifted and pc.any(pc.is_nan(column)).as_py():
-                raise ValueError(f"{source} has a NaN key in {name}")
+        if drifted and pa.types.is_floating(column.type) and pc.any(pc.is_nan(column)).as_py():
+            raise ValueError(f"{source} has a NaN key in {name}")
         if pa.types.is_string(column.type) and pc.any(pc.equal(column, "")).as_py():
             raise ValueError(f"{source} has an empty key in {name}")
         if column is not original:
@@ -536,18 +530,13 @@ def portfolio_report(
         if not pc.all(matches).as_py():
             raise ValueError(f"Held and regression {label} values must match {field}")
     gross = np.add.reduceat(contributions, offsets)
-    output = rows
     if drifted:
         _check_drift_windows(windows, rows, held if risk_table is None else None)
         turnover = _drifted_turnover(
             rows, offsets, weights, log_returns, gross, transaction_cost_bps
         )
     else:
-        if "_snapshot_code" in rows.column_names:
-            output = rows.set_column(1, "code", rows["_snapshot_code"]).drop(["_snapshot_code"])
-        # Keep the original snapshot calculation for previously supported float codes.
-        targets = output if original["code"].type in (pa.float32(), pa.float64()) else rows
-        turnover = column_values(calculate_turn_over(targets.select(_KEYS + ["weight"])), "weight")
+        turnover = column_values(calculate_turn_over(rows.select(_KEYS + ["weight"])), "weight")
     performance = _ledger(
         windows,
         gross,
@@ -555,9 +544,13 @@ def portfolio_report(
         np.add.reduceat(np.abs(weights), offsets),
         transaction_cost_bps,
     )
-    result = {"performance": performance, "positions": output}
+    result = {"performance": performance, "positions": rows}
     if drifted:
         _restore_drift_keys(result, original.schema)
+    elif "_snapshot_code" in rows.column_names:
+        result["positions"] = rows.set_column(1, "code", rows["_snapshot_code"]).drop(
+            ["_snapshot_code"]
+        )
     if risk_table is None:
         return result
     risks = _portfolio_panel(as_arrow(risk_table), "Risks", drifted)

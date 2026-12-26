@@ -1,7 +1,23 @@
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
 from alphamind.data.arrow import as_arrow
+
+
+def _normalize_float_key(column):
+    """Match floating keys by value, including both signs of zero."""
+    dtype = column.type.value_type if pa.types.is_dictionary(column.type) else column.type
+    if not pa.types.is_floating(dtype):
+        return column
+    if column.type != dtype:
+        column = column.cast(dtype)
+    if pa.types.is_float16(dtype):
+        # Arrow 15 cannot cast half floats. Keep nulls distinct from NaNs.
+        mask = column.is_null().to_numpy() if column.null_count else None
+        column = pa.array(column.to_numpy().astype(np.float64), mask=mask)
+    # Adding a double zero widens exactly and removes the sign before Arrow hashing.
+    return pc.add(column, 0.0)
 
 
 def _rectangular_width(table, dates):
@@ -112,7 +128,13 @@ def _aligned_turnover(table, dates, factors):
 
 
 def calculate_turn_over(pos_table: pa.Table) -> pa.Table:
-    table = as_arrow(pos_table).sort_by("trade_date")
+    table = as_arrow(pos_table)
+    if table.num_rows:
+        codes = table["code"]
+        normalized = _normalize_float_key(codes)
+        if normalized is not codes:
+            table = table.set_column(table.schema.get_field_index("code"), "code", normalized)
+    table = table.sort_by("trade_date")
     factors = [name for name in table.column_names if name not in ("trade_date", "code")]
     dates = pc.unique(table["trade_date"])
     if table.num_rows == 0:
