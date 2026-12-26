@@ -10,7 +10,7 @@ lists the public entry points.
 | Boundary | What changed | Migration check |
 | --- | --- | --- |
 | [Factor queries](factor-expressions.md) | Cross-sectional inputs use membership on each historical date. A raw lag can still use pre-entry history. | Compare a one-day query with the same day in a range using identical lookback data. Keep group keys with the panel when sorting. |
-| [Feature versions](arrow-data.md) | A membership mask does not establish when a vendor published a feature. | Align versioned data to decision timestamps before computing the cross-section. Keep the universe and data revision alongside the run. |
+| [Feature versions](arrow-data.md#choose-the-cutoff-before-ranking) | `join_point_in_time` still uses individual decision times by default. | Before a market-wide rank, pass `cutoff_by=["trade_date"]`. Keep `cutoff_at` and `available_at` for audit and project them out before calling `Transformer`. |
 | [Preprocessing](data-preprocessing.md) | Centered risk columns participate in neutralization even if their sum is zero. | Recompute residuals and compare exposures. All-zero columns are still skipped. |
 | [Training and prediction](machine-learning.md) | Features, labels and risk rows align by unique date and code. Prediction buckets can retain candidates with unavailable labels. | Keep the Arrow keys through every join. Use `prepare_data(..., include_unlabeled=True)` to opt in outside `fetch_data_package`. Mask nonfinite labels only when fitting or scoring. |
 | [SQL return windows](databases.md#forward-return-window-end-dates) | The range query can return both observed endpoints. | Request `include_label_window=True` for absolute security returns. Retain `label_start` and `label_end_date` across suspensions. |
@@ -80,6 +80,19 @@ for result in (ledger, rebuilt["performance"]):
 | Ranked backtest with a rate, including explicit zero | `source="rank"` | Pass both `gross_return` and `transaction_cost` through unchanged. The adapter verifies the reported net log return and converts returns to simple units. |
 | [SQL strategy](strategy-backtesting.md) | `source="strategy"`, a realized `schedule` and optional `diagnostics` | The adapter drops the placeholder row and aligns returns to decisions. Supply `period_start` when execution is delayed. |
 | [Intraday backtest](performance-attribution.md) | `source="intraday"` | Fees are already included. Preserve the timestamp and NAV. Reconcile individual trades using the optional fills table. |
+
+`portfolio_report` and `replay_predictions` default to
+`turnover_basis="snapshot"`, matching the target changes used by the
+ranked backtest and CLI. To reprice the same selections after market
+moves, run [drifted accounting](research-validation.md#turnover-after-market-moves)
+on the weights and security returns. Use contiguous periods without
+`period_start` and pass the fee rate once. Existing net portfolio returns
+alone cannot recover the trades.
+
+For [intraday period comparisons](strategy-backtesting.md#intraday-period-reports),
+keep the original bar performance, request `return_fills=True` and supply
+an explicit session mapping. A bar report alone lacks the fill amounts
+needed to account for opening gaps.
 
 A delayed execution update carries the leverage of the realized trade.
 Custom executors should consume `data_dict["return"]` as a simple return

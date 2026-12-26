@@ -45,8 +45,13 @@ uv run --frozen python examples/parquet_demo/research.py --output /tmp/alpha-min
 ```
 
 This smaller study writes its own panel, development and holdout trials,
-portfolio ledgers and diagnostics. See [Research validation](../../docs/research-validation.md)
-for the assumptions, output layout and examples.
+portfolio ledgers and diagnostics. In `development/cpcv/`, compare
+`performance.parquet` (successive targets) with `drifted.parquet`
+(holdings after returns and fees) by `trial_id`, `path_id` and `trade_date`.
+Both use the same top 12 securities and 10 bp rate. See
+[Portfolio accounting](../../docs/research-validation.md#portfolio-accounting)
+for the assumptions and [the study guide](../../docs/research-validation.md#reproduce-the-offline-study)
+for the output layout.
 
 ## The 20 functional artifacts
 
@@ -104,8 +109,9 @@ assert attribution.num_rows == 1
 The demo generates one value per security and day. If your data includes
 revisions, use [point-in-time feature alignment](../../docs/arrow-data.md#point-in-time-feature-alignment)
 before `calculate_features` and `process_features`. Keep the actual availability
-time of each release. This standalone example ranks Friday's observations at
-08:00 UTC on Monday.
+time of each release. On Monday, B decides at 08:00 UTC and the other three
+securities decide at 09:00. Rank Friday's observations using only releases
+visible to the whole market at 08:00.
 
 ```python
 from datetime import date, datetime, timedelta, timezone
@@ -125,7 +131,7 @@ decisions = pa.table(
     {
         "trade_date": [monday] * 4,
         "code": ["D", "B", "C", "A"],
-        "decision_at": [cutoff] * 4,
+        "decision_at": [later, cutoff, later, later],
     }
 )
 versions = pa.table(
@@ -133,12 +139,19 @@ versions = pa.table(
         "code": ["A", "C", "D", "A", "C"],
         "observation_date": [friday] * 5,
         "available_at": [later, cutoff, earlier, cutoff, earlier],
-        "raw_value": [99.0, None, 10.0, 20.0, 30.0],
+        "raw_value": [5.0, None, 10.0, 20.0, 30.0],
     }
 )
 
-aligned = join_point_in_time(decisions, versions, feature_columns=["raw_value"], max_age_days=3)
+options = dict(feature_columns=["raw_value"], max_age_days=3)
+individual = join_point_in_time(decisions, versions, **options)
+assert individual["raw_value"].to_pylist() == [10.0, None, None, 5.0]
+assert "cutoff_at" not in individual.column_names
+
+aligned = join_point_in_time(decisions, versions, cutoff_by=["trade_date"], **options)
 assert aligned["code"].to_pylist() == ["D", "B", "C", "A"]
+assert aligned["decision_at"].equals(decisions["decision_at"])
+assert aligned["cutoff_at"].to_pylist() == [cutoff] * 4
 assert aligned["raw_value"].to_pylist() == [10.0, None, None, 20.0]
 assert aligned["observation_date"].to_pylist() == [friday, None, friday, friday]
 assert aligned["available_at"].to_pylist() == [earlier, None, cutoff, cutoff]
@@ -155,9 +168,10 @@ assert ranked["rank"].to_pylist() == [2.0, 1.0]
 
 Monday is three calendar days after Friday. A limit of three includes the
 observations and a limit of two excludes them, even though the releases
-arrived on Monday. At 08:00, A's 09:00 revision is still in the future.
-B has no version, so both source fields are null. C's 08:00 revision
-replaces 30 with null and retains its observation date and release time.
+arrived on Monday. B has no version, yet its decision sets the shared cutoff.
+The default join sees A's 09:00 revision to 5. The grouped join keeps 20,
+so A ranks above D. C's 08:00 revision replaces 30 with null and retains
+its observation date and release time.
 
 The example keeps `aligned` for auditing and excludes missing values from
 the ranking. Selecting just the keys and feature keeps the unsupported
@@ -230,7 +244,7 @@ from math import exp
 
 import pyarrow as pa
 
-from alphamind.api import run_rank_backtest
+from alphamind.api import portfolio_report, run_rank_backtest
 from alphamind.data import write_parquet
 
 first, second, end = "2026-12-07", "2026-12-08", "2026-12-09"
@@ -253,9 +267,24 @@ assert net["turn_over"].to_pylist() == [1.0, 2.0]
 assert net["transaction_cost"].to_pylist() == [0.001, 0.002]
 assert abs(exp(sum(net["return"].to_pylist())) - 0.997002) < 1e-12
 
+drifted = portfolio_report(
+    positions,
+    panel,
+    schedule=net.select(["trade_date", "period_end"]),
+    turnover_basis="drifted",
+    transaction_cost_bps=10,
+)["performance"]
+assert abs(drifted["turn_over"][1].as_py() - (1 + 1 / 0.999)) < 1e-12
+assert abs(drifted["nav"][-1].as_py() - 0.997001) < 1e-12
+
 write_parquet(panel, "rank-costs/panel.parquet")
 write_parquet(schedule, "rank-costs/schedule.parquet")
 ```
+
+The [drifted report](../../docs/research-validation.md#turnover-after-market-moves)
+uses only the typed dates from `net`. It recomputes fees from the trades.
+The first fee leaves NAV at 0.999 while A is still worth 1. Selling A
+and investing 0.999 in B gives turnover `1 / 0.999 + 1` even at flat prices.
 
 From the same working directory, run the installed CLI on Linux with a
 fresh output path. The command below produces six return columns. An

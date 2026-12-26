@@ -74,7 +74,7 @@ what the strategy knew at an earlier decision.
 
 | Input | Unique key | Other required columns |
 | --- | --- | --- |
-| `decisions` | `(trade_date, code)` | `decision_at`, the cutoff for that security and trading day |
+| `decisions` | `(trade_date, code)` | `decision_at` for that security and day, plus any grouping columns |
 | `versions` | `(code, observation_date, available_at)` | All requested features, with one complete version per row |
 
 Both inputs accept a PyArrow table, record batch, batch reader, or an object
@@ -97,10 +97,30 @@ missing or ambiguous required columns, null or duplicate keys, invalid dates
 or event times and output name collisions raise `ValueError`. Unsupported
 input objects raise `TypeError`.
 
+### Choose the cutoff before ranking
+
+By default (`cutoff_by=None`), each row uses its own `decision_at`. This
+works for independent signals. In a cross-sectional rank, a revision
+available to B at 15:00 could also change A's 09:30 rank. Give the join
+the full set of decisions that feed the calculation.
+
+| Calculation | Keyword | Cutoff for every member |
+| --- | --- | --- |
+| Market-wide rank | `cutoff_by=["trade_date"]` | Earliest decision that day |
+| Rank within each sector | `cutoff_by=["trade_date", "sector"]` | Earliest decision in that sector that day |
+
+The join takes the minimum **before** looking for versions. Even a security
+with no release can set the cutoff. Membership and grouping values must
+already be known then. Supply distinct, nonempty column names from
+`decisions`, including `trade_date`, as a sequence. Bare strings, nested
+keys, nulls, NaNs and empty string values are invalid. Dictionary keys
+group by decoded value. Grouping affects version selection only. Specify
+the [rank groups](factor-expressions.md#cross-sectional-groups) separately.
+
 ### Which version wins
 
 For the same code, keep versions with `observation_date <= trade_date` and
-`available_at <= decision_at`. The join compares instants in UTC nanoseconds.
+`available_at <= cutoff`. The join compares instants in UTC nanoseconds.
 A release at the cutoff qualifies. A release one nanosecond later does not.
 Choose the latest eligible observation date, then the latest available revision
 of **that observation**. A late correction to an older observation cannot
@@ -117,11 +137,14 @@ qualifies at release with `max_age_days=2` and expires on December 10.
 The returned `pyarrow.Table` preserves every decision row in input order,
 including the original columns, types and metadata. It appends nullable
 features in request order with their source types, then `observation_date`
-(`date32`) and `available_at` (`timestamp[ns, tz=UTC]`). Check these two fields
-before handling missing values.
+(`date32`) and `available_at` (`timestamp[ns, tz=UTC]`). Grouped joins also
+append `cutoff_at` (`timestamp[ns, tz=UTC]`) last, leaving `decision_at`
+intact. Only grouped joins reserve the name `cutoff_at`. The default keeps
+an existing column of that name and adds no cutoff column.
 
-- **No match** leaves every appended field null.
-- **A matched version** supplies both fields even if a feature is null or NaN.
+- **No match** leaves the features and both source fields null. A grouped
+  row still records its cutoff.
+- **A matched version** supplies both source fields even if a feature is null or NaN.
   All features come from that row. The join never fills gaps from older versions.
 
 Typed empty inputs are valid. Empty decisions produce the full output schema
@@ -132,6 +155,12 @@ by `Transformer`. The project's pinned calc-flow version rejects
 `timestamp[ns, tz=UTC]` in the input schema, even for an unused column.
 See the [Parquet demo's release history example](../examples/parquet_demo/README.md#align-releases-before-ranking)
 for a runnable join followed by a cross-sectional rank.
+
+For [daily sample validation](machine-learning.md#walk-forward-validation),
+provide the derived feature's actual `feature_available_at`. A row's release
+time alone cannot establish when the whole rank was available. The join
+keeps nanoseconds, while `sample_index` requires times representable exactly
+in UTC microseconds.
 
 ## Common Arrow helpers
 

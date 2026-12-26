@@ -330,7 +330,8 @@ assert positions.num_rows == 2
 
 Load stored bars and targets with `read_parquet` and save each output with `write_parquet`. Preserve the timestamp timezone in the Parquet schema. Generate target weights upstream from factors, prices, and risk exposures that were available at the signal time. The daily SQL strategy and its model-training pipeline use their existing trading-date schedule. See [Arrow and files](arrow-data.md) for Parquet usage.
 
-For daily performance, assign each closing timestamp to its trading session and compound the net simple returns as `prod(1 + r) - 1`, where `r` is the series of bar returns. For risk attribution, align security returns and exposures by full timestamp and code before passing them to the existing Arrow analysis functions, which expect the time key to be named `trade_date`. To reconcile with the reported bar return, calculate P&L up to the open using the incoming holdings and P&L from the open to the close using the post-trade holdings. Divide both contributions and the fee by the previous closing NAV. See [Performance, turnover, and risk attribution](performance-attribution.md).
+For daily performance, use [intraday period reports](#intraday-period-reports).
+For risk attribution, align security returns and exposures by full timestamp and code before passing them to the existing Arrow analysis functions, which expect the time key to be named `trade_date`. To reconcile with the reported bar return, calculate P&L up to the open using the incoming holdings and P&L from the open to the close using the post-trade holdings. Divide both contributions and the fee by the previous closing NAV. See [Performance, turnover, and risk attribution](performance-attribution.md).
 
 ### Intraday fills
 
@@ -365,6 +366,107 @@ no trades and signals that expire at the end of the replay generate no fill
 rows. An empty `fills` table retains the full schema above. See
 [Reconcile intraday fills](performance-attribution.md#reconcile-intraday-fills)
 for an example that recovers turnover and costs from the individual trades.
+
+### Intraday period reports
+
+Use `intraday_period_report(performance, fills, periods)` to compare an
+intraday strategy with a daily one. Request `return_fills=True` and pass
+the first and third tables from **one complete replay** starting in cash.
+To keep individual bars, `return_report(performance, source="intraday")`
+still needs only `timestamp`, `return` and `nav`.
+
+| Arrow input | Required columns | Rules |
+| --- | --- | --- |
+| `performance` | `timestamp`, `return`, `nav`, `turn_over`, `transaction_cost` | One row per bar. Net simple returns above −1 must compound from 1 to the reported positive closing NAV. Turnover and costs must be nonnegative. |
+| `fills` | `timestamp`, `code`, `notional_delta`, `open_nav`, `fee` | One row per execution time and string code traded. Use nonzero signed amounts, positive opening NAV and nonnegative fees. Every fill must match a bar. |
+| `periods` | `timestamp`, `trade_date`, `period_end` | Map every bar exactly once, including bars without trades. Use the execution bar's end label even when the signal belongs to an earlier period. |
+
+The inputs accept the same Arrow objects as [bar replay](#intraday-bar-backtesting)
+and can be unsorted. Required columns must be unambiguous and non-null,
+with finite numeric values. Event timestamps must have a time
+zone and match exactly in UTC nanoseconds. The two calendar labels must
+be Arrow `date32` or timestamps at exactly midnight UTC. Naive labels
+count as UTC. Strings and `date64` are rejected.
+
+In timestamp order, each decision date must occupy one contiguous block
+with one end date. Require `trade_date < period_end` and end each period
+by the next decision. The mapping can span a lunch break or midnight.
+Use the trading calendar to set these labels. The function never infers
+sessions from the UTC day. A missing bar mapping, overlapping windows
+or a fill that fails reconciliation raises `ValueError`.
+
+The report [reconciles individual bars](performance-attribution.md#what-the-period-report-verifies).
+Every fill on the first traded bar must have `open_nav == 1.0`. After
+that, you must provide accurate opening valuations, including price gaps.
+The three tables alone cannot independently establish those values.
+
+The result is a `pyarrow.Table` in decision order. Its first two columns
+are `trade_date` and `period_end` as UTC microsecond timestamps. The five
+`float64` columns follow in the order below. Three empty inputs with the
+required schemas give an empty result with this schema.
+
+| Column | Calculation with previous period's closing NAV `B` (initially 1) and this period's last closing NAV `V` |
+| --- | --- |
+| `net_return` | `V / B - 1`, equivalent to compounding net bar returns |
+| `log_return` | `log(V / B)` |
+| `nav` | `V` |
+| `turn_over` | Sum of absolute fill amounts divided by `B` |
+| `transaction_cost` | Sum of fee amounts divided by `B` |
+
+In this example, the first period spans three bars. A buy of 1 and a
+sale of 1.2 after the break yield turnover 2.2. Summing the bar ratios
+would use different denominators. The last signal on January 6 trades
+on January 7, so the purchase counts in the second period. Closing NAV
+already includes all fees.
+
+```python
+from datetime import date, datetime, timedelta, timezone
+
+import numpy as np
+import pyarrow as pa
+
+import alphamind.api as am
+
+days = [date(2026, 1, d) for d in range(5, 9)]
+zone = timezone(timedelta(hours=8))
+times = [
+    datetime(2026, 1, day, hour, minute, tzinfo=zone)
+    for day, hour, minute in [(6, 9, 31), (6, 11, 30), (6, 13, 1), (7, 9, 31), (8, 9, 31)]
+]
+bars = pa.table(
+    {
+        "timestamp": times,
+        "code": ["A"] * 5,
+        "open": [100, 100, 120, 100, 105],
+        "close": [100, 110, 120, 105, 99.75],
+    }
+)
+targets = pa.table({"timestamp": times[:3], "code": ["A"] * 3, "weight": [1, 0, 1]})
+performance, _, fills = am.run_intraday_backtest(
+    bars, targets, transaction_cost_bps=10, return_fills=True
+)
+periods = pa.table(
+    {
+        "timestamp": times,
+        "trade_date": [days[0]] * 3 + days[1:3],
+        "period_end": [days[1]] * 3 + days[2:],
+    }
+)
+book = am.intraday_period_report(performance, fills, periods)
+np.testing.assert_allclose(book["turn_over"], [2.2, 1.0, 0.0])
+np.testing.assert_allclose(book["transaction_cost"], [0.0022, 0.001, 0.0])
+np.testing.assert_allclose(book["nav"], [1.1978, 1.2564922, 1.1936077])
+
+daily = pa.table(
+    {"trade_date": days[:-1], "period_end": days[1:], "net_return": [0.01, -0.01, 0.02]}
+)
+summary = am.compare_returns({"daily": daily, "intraday": book})
+assert summary["periods"].to_pylist() == [3, 3]
+```
+
+For [strategy comparisons](research-validation.md#search-diagnostics-and-allocation),
+use identical decision dates and period ends for every strategy. This
+report has no `period_start`, so use peers with the same window schema.
 
 ## Intraday backtesting from databases
 

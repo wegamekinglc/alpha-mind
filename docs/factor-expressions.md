@@ -74,6 +74,11 @@ region_industry_rank = CSRank("momentum", groups=["region", "industry"])
 
 These grouping columns must be present in the input. Time-series and cross-sectional expressions also require `trade_date` and the entity column specified as the first argument to `transform`.
 
+For revised inputs, [align releases](arrow-data.md#choose-the-cutoff-before-ranking)
+before calling `Transformer`. Use `cutoff_by=["trade_date", "industry"]` for
+the industry rank above. If the same inputs also feed a market-wide rank,
+use `cutoff_by=["trade_date"]` so every industry meets the earliest decision.
+
 For a changing universe, `fetch_factor_range` uses the members on each
 observation date for every cross-sectional operation. The order of nested
 operations matters when a security joins or re-enters the universe.
