@@ -1,5 +1,6 @@
 """Decision-dated, cost-aware accounting for completed non-overlapping periods."""
 
+import math
 from typing import Literal, Optional
 
 import numpy as np
@@ -219,6 +220,7 @@ def _bar_amounts(bars, fills):
             raise ValueError("Positive fill_price times quantity_delta must match notional_delta")
 
     opening = np.ones(len(bars))
+    traded, charged = np.zeros((2, len(bars)))
     if len(bar):
         nav = column_values(fills, "open_nav")
         first = bar.min()
@@ -229,8 +231,18 @@ def _bar_amounts(bars, fills):
         if not np.isfinite(nav).all() or np.any(nav <= 0) or np.any(opening[bar] != nav):
             raise ValueError("Fills at each timestamp must share the same positive open_nav")
 
-    traded = np.bincount(bar, weights=np.abs(amounts), minlength=len(bars))
-    charged = np.bincount(bar, weights=fees, minlength=len(bars))
+        # Sequential accumulation can cross the reconciliation tolerance in a large basket.
+        order = np.argsort(bar, kind="stable")
+        counts = np.bincount(bar)
+        stops = np.cumsum(counts)
+        for i in np.flatnonzero(counts):
+            rows = order[stops[i] - counts[i] : stops[i]]
+            try:
+                traded[i] = math.fsum(np.abs(amounts[rows]))
+                charged[i] = math.fsum(fees[rows])
+            except OverflowError as exc:
+                raise ValueError("Bar notional_delta and fee totals must be finite") from exc
+
     turnover = column_values(bars, "turn_over")
     cost = column_values(bars, "transaction_cost")
     # An arbitrarily small nonzero trade still has a fill. Only ratios use a tolerance.
@@ -307,16 +319,23 @@ def intraday_period_report(
 def _drift_panel(table, source, fields=(), ids=()):
     _require_columns(table, [*ids, *_KEYS, *fields], source)
     for name in (*ids, "code"):
-        column = table[name]
+        original = column = table[name]
         if pa.types.is_dictionary(column.type):
             column = column.cast(column.type.value_type)
-            table = table.set_column(table.schema.get_field_index(name), name, column)
+        if pa.types.is_large_string(column.type):
+            # Match the UTF-8 type used by as_arrow for plain strings.
+            column = column.cast(pa.string())
         if column.null_count:
             raise ValueError(f"{source} has a null key in {name}")
-        if pa.types.is_floating(column.type) and pc.any(pc.is_nan(column)).as_py():
-            raise ValueError(f"{source} has a NaN key in {name}")
+        if pa.types.is_floating(column.type):
+            # Arrow hashes signed zeros separately. Canonicalize before any key operation.
+            column = pc.add(column, pa.scalar(0.0, type=column.type))
+            if pc.any(pc.is_nan(column)).as_py():
+                raise ValueError(f"{source} has a NaN key in {name}")
         if pa.types.is_string(column.type) and pc.any(pc.equal(column, "")).as_py():
             raise ValueError(f"{source} has an empty key in {name}")
+        if column is not original:
+            table = table.set_column(table.schema.get_field_index(name), name, column)
     # Assuming UTC on a naive timestamp retains its input unit. Align at the
     # schedule's precision for joins, then restore the decision type on output.
     dates = table["trade_date"]
@@ -327,6 +346,21 @@ def _drift_panel(table, source, fields=(), ids=()):
     return table
 
 
+def _dictionary_key(column, dtype):
+    # After sorting, a single chunk can contain more distinct keys than any input batch.
+    index = dtype.index_type
+    capacity = 1 << (index.bit_width - int(pa.types.is_signed_integer(index)))
+    chunks = []
+    for chunk in column.chunks:
+        encoded = pc.dictionary_encode(chunk)
+        if len(encoded.dictionary) <= capacity:
+            chunks.append(encoded.cast(dtype))
+        else:
+            for start in range(0, len(chunk), capacity):
+                chunks.append(pc.dictionary_encode(chunk.slice(start, capacity)).cast(dtype))
+    return pa.chunked_array(chunks, type=dtype)
+
+
 def _restore_drift_keys(report, schema, ids=()):
     for name, keys in (("performance", ["trade_date"]), ("positions", _KEYS)):
         table = report[name]
@@ -335,8 +369,10 @@ def _restore_drift_keys(report, schema, ids=()):
             column = table[key]
             if column.type != dtype:
                 if pa.types.is_dictionary(dtype):
-                    column = pc.dictionary_encode(column)
-                table = table.set_column(table.schema.get_field_index(key), key, column.cast(dtype))
+                    column = _dictionary_key(column, dtype)
+                else:
+                    column = column.cast(dtype)
+                table = table.set_column(table.schema.get_field_index(key), key, column)
         report[name] = table
 
 

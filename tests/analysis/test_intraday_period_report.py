@@ -1,4 +1,5 @@
 import datetime as dt
+import math
 
 import numpy as np
 import pyarrow as pa
@@ -241,3 +242,46 @@ def test_period_report_validates_raw_schema_and_performance_before_aggregation(r
             api.intraday_period_report(bad, fills, periods)
     with pytest.raises(TypeError, match="Arrow"):
         api.intraday_period_report(performance, fills, [])
+
+
+def test_real_replay_reconciles_in_both_fill_orders():
+    n = 3000
+    times = [dt.datetime(2026, 1, 6, 9, m, tzinfo=dt.timezone.utc) for m in (31, 32)]
+    codes = [f"{i:06d}" for i in range(n)]
+    bars = pa.table(
+        {
+            "timestamp": [times[0]] * n + [times[1]] * n,
+            "code": codes * 2,
+            "open": np.ones(2 * n),
+            "close": np.ones(2 * n),
+        }
+    )
+    weights = np.r_[np.full(512, 1 / 128), np.full(n - 512, 0.0002)]
+    weights[1::2] *= -1
+    targets = (
+        bars.select(["timestamp", "code"]).slice(0, n).append_column("weight", pa.array(weights))
+    )
+    perf, _, fills = api.run_intraday_backtest(
+        bars, targets, transaction_cost_bps=10, return_fills=True
+    )
+    periods = pa.table(
+        {"timestamp": times, "trade_date": [DAYS[0]] * 2, "period_end": [DAYS[1]] * 2}
+    )
+    exact = math.fsum(abs(x) for x in fills["notional_delta"].to_pylist())
+    fees = math.fsum(fills["fee"].to_pylist())
+    assert abs(exact - perf["turn_over"][1].as_py()) < 1e-14
+    assert abs(fees - perf["transaction_cost"][1].as_py()) < 1e-14
+    book = api.intraday_period_report(perf, fills, periods)
+    reverse = fills.take(np.arange(n - 1, -1, -1))
+    assert api.intraday_period_report(perf, reverse, periods).equals(book)
+    np.testing.assert_allclose(book["turn_over"], [4.4976], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(book["transaction_cost"], [0.0044976], rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("field", ["turn_over", "transaction_cost"])
+def test_bar_reconciliation_uses_only_absolute_tolerance(replay, field):
+    performance, fills, periods = replay
+    values = performance[field].to_numpy().copy()
+    values[1] += 1.5e-12
+    with pytest.raises(ValueError, match=field):
+        api.intraday_period_report(replace(performance, field, values), fills, periods)

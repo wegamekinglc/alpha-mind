@@ -412,3 +412,105 @@ def test_drifted_replay_ranks_by_key_values_and_preserves_arrow_key_types():
         assert table["trade_date"].type == pa.timestamp("s", "UTC")
         assert table["trial_id"].type == predictions["trial_id"].type
         assert table["trial_id"].to_pylist() == ["T", "T"]
+
+
+def _daily_panel(codes, **columns):
+    return pa.table(
+        {
+            "trade_date": [day(5), day(6)],
+            "label_end_date": [day(6), day(7)],
+            "code": codes,
+            "prediction": [1.0, 1.0],
+            "dx": [0.0, 0.0],
+            **columns,
+        }
+    )
+
+
+@pytest.mark.parametrize("field", ["path_id", "trial_id"])
+def test_drifted_signed_zero_is_one_key_across_folds(field):
+    panel = _daily_panel(
+        ["A", "A"],
+        trade_date=[day(5)] * 2,
+        label_end_date=[day(6)] * 2,
+        fold_id=[0, 1],
+        dx=np.log1p([0.1, -0.1]),
+        **{field: [0.0, -0.0]},
+    )
+    for rows in (panel, panel.take([1, 0])):
+        with pytest.raises(ValueError, match="duplicate"):
+            api.replay_predictions(rows, top_n=1, turnover_basis="drifted")
+
+
+def test_drifted_numeric_code_zero_is_not_an_exit_and_reentry():
+    panel = _daily_panel([0.0, -0.0], weight=[1.0, 1.0])
+    result = api.portfolio_report(panel, turnover_basis="drifted", transaction_cost_bps=10)
+    performance = result["performance"]
+    np.testing.assert_allclose(performance["turn_over"], [1, 0.001 / 0.999], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(performance["nav"], [0.999, 0.998999], rtol=0, atol=1e-12)
+
+
+def test_drifted_signed_zero_aligns_across_holdings_returns_and_risks():
+    codes = pa.array([-0.0, 0.0], type=pa.float32())
+    positions = _daily_panel(codes, weight=[1.0, 1.0]).select(["trade_date", "code", "weight"])
+    returns = _daily_panel(codes.take([1, 0]))
+    risks = returns.select(["trade_date", "code"]).append_column("BETA", pa.array([1.0, 2.0]))
+    report = api.portfolio_report(positions, returns, risk_table=risks, turnover_basis="drifted")
+    assert report["positions"]["code"].type == codes.type
+    assert report["performance"]["turn_over"].to_pylist() == [1, 0]
+    assert report["exposures"]["BETA"].to_pylist() == [1.0, 2.0]
+    assert np.signbit(positions["code"].to_numpy()).tolist() == [True, False]
+
+
+@pytest.mark.parametrize("entry", ["portfolio", "replay"])
+def test_drifted_independent_int8_dictionaries_across_batches(entry):
+    width = 65
+    chunks = []
+    expected = []
+    for i in range(2):
+        names = [f"{i}-{j:03d}" for j in range(width)]
+        expected.extend(names)
+        codes = pa.DictionaryArray.from_arrays(pa.array(range(width), type=pa.int8()), names)
+        chunks.append(
+            pa.table(
+                {
+                    "code": codes,
+                    "trade_date": [day(5 + i)] * width,
+                    "label_end_date": [day(6 + i)] * width,
+                    "weight": [1.0 / width] * width,
+                    "dx": [0.0] * width,
+                    "prediction": [1.0] * width,
+                }
+            )
+        )
+    panel = pa.concat_tables(chunks)
+    options = dict(turnover_basis="drifted", transaction_cost_bps=10)
+    if entry == "portfolio":
+        result = api.portfolio_report(panel.to_reader(), **options)
+    else:
+        result = api.replay_predictions(panel.drop(["weight"]).to_reader(), top_n=width, **options)
+    result["positions"].validate(full=True)
+    assert result["positions"]["code"].type == panel["code"].type
+    assert result["positions"]["code"].to_pylist() == expected
+    np.testing.assert_allclose(result["performance"]["nav"], [0.999, 0.997001], rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("field", ["path_id", "trial_id", "code"])
+def test_drifted_empty_decoded_large_string_is_invalid(field):
+    empty = pa.array(["", ""], type=pa.large_string()).dictionary_encode()
+    with pytest.raises(ValueError, match=field):
+        if field == "code":
+            api.portfolio_report(_daily_panel(empty, weight=[1.0, 1.0]), turnover_basis="drifted")
+        else:
+            panel = _daily_panel(["A", "A"], **{field: empty})
+            api.replay_predictions(panel, top_n=1, turnover_basis="drifted")
+
+
+def test_drifted_large_string_dictionary_can_match_plain_utf8_returns():
+    codes = pa.array(["A", "A"], type=pa.large_string()).dictionary_encode()
+    positions = _daily_panel(codes, weight=[1.0, 1.0]).select(["trade_date", "code", "weight"])
+    report = api.portfolio_report(
+        positions, _daily_panel(["A", "A"]), turnover_basis="drifted", transaction_cost_bps=10
+    )
+    assert report["positions"]["code"].type == codes.type
+    np.testing.assert_allclose(report["performance"]["nav"], [0.999, 0.998999], rtol=0, atol=1e-12)
