@@ -478,7 +478,7 @@ def portfolio_report(
     if "label_start" in fields:
         returns = with_column(returns, "label_start", _time(returns, "label_start"))
     # Arrow joins cannot carry an inferred null column on a fully cash path.
-    null_dx = drifted and pa.types.is_null(returns["dx"].type)
+    null_dx = pa.types.is_null(returns["dx"].type)
     selected = fields[1:] if null_dx else fields
     holdings = positions.select(_KEYS + ["weight"])
     if not drifted and pa.types.is_floating(positions["code"].type):

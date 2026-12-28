@@ -301,7 +301,12 @@ def test_drifted_turnover_includes_exits_into_cash_with_missing_unheld_return():
     assert report["positions"]["contribution"].to_pylist() == [0.0] * 3
 
 
-def test_drifted_all_cash_accepts_null_typed_returns_without_changing_position_schema():
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"turnover_basis": "snapshot"}, {"turnover_basis": "drifted"}],
+    ids=["default", "snapshot", "drifted"],
+)
+def test_all_cash_accepts_null_typed_returns_without_changing_position_schema(options):
     cash = pa.table(
         {
             "trade_date": [day(5)],
@@ -311,9 +316,21 @@ def test_drifted_all_cash_accepts_null_typed_returns_without_changing_position_s
             "label_end_date": [day(6)],
         }
     )
-    result = api.portfolio_report(cash, turnover_basis="drifted")
+    result = api.portfolio_report(cash, **options)
     assert result["positions"]["dx"].type == pa.null()
+    assert result["positions"]["contribution"].to_pylist() == [0.0]
     assert result["performance"]["nav"].to_pylist() == [1.0]
+
+
+def test_null_typed_returns_are_invalid_for_selected_holdings_and_regression_rows():
+    positions, returns, risk = inputs()
+    returns = returns.set_column(2, "dx", pa.nulls(len(returns)))
+    predictions = returns.append_column("prediction", positions["weight"])
+    with pytest.raises(ValueError, match="Missing return.*A"):
+        api.replay_predictions(predictions, top_n=1)
+    cash = positions.set_column(2, "weight", pa.repeat(0.0, len(positions)))
+    with pytest.raises(ValueError, match="complete regression universe"):
+        api.portfolio_report(cash, returns, risk_table=risk)
 
 
 def test_drifted_validation_does_not_change_snapshot_period_or_cost_rules():
