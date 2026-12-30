@@ -16,8 +16,8 @@ def _normalize_float_key(column):
         # Arrow 15 cannot cast half floats. Keep nulls distinct from NaNs.
         mask = column.is_null().to_numpy() if column.null_count else None
         column = pa.array(column.to_numpy().astype(np.float64), mask=mask)
-    # Adding a double zero widens exactly and removes the sign before Arrow hashing.
-    return pc.add(column, 0.0)
+    # A Python float would widen float32 keys and slow Arrow grouping and joins.
+    return pc.add(column, pa.scalar(0.0, type=column.type))
 
 
 def _rectangular_width(table, dates):

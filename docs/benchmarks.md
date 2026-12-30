@@ -40,12 +40,14 @@ uv run --frozen alphamind-benchmarks --size 10000 --samples 10 --warmup 3 \
     --case research_membership --case research_uniqueness \
     --case research_walk_forward --case research_cpcv --case research_importance \
     --case research_barriers --case research_portfolio \
+    --case research_snapshot_float32 --case research_snapshot_float32_mixed \
+    --case research_snapshot_float32_high --case research_snapshot_int64 \
     --case research_selection --case research_hrp \
     --output benchmark-results/research
 ```
 
 The [factories](../src/alphamind/benchmarks/research.py) prepare seeded
-Arrow data once, outside the timer. Panel cases shuffle security rows
+Arrow data once, outside the timer. The original panel cases shuffle security rows
 across up to 24 observed dates. A partial final security retains its own
 shorter history. Training cases use two features and three-observation
 labels. The last two cases use eight aligned strategy return streams.
@@ -59,9 +61,19 @@ No SQL calls, file output or input generation are timed in this group.
 | `research_cpcv` | Six groups, two held out, 15 purged refits, assembly and scoring of five paths | 16 |
 | `research_importance` | Forward fits, within-date permutation, isolated-feature and drop-feature refits | 16 |
 | `research_barriers` | First-touch search using close prices, 2% barriers and a five-observation horizon | 1 |
-| `research_portfolio` | Key alignment of reversed risk rows, turnover, 10 bps fees, NAV and attribution | 1 |
+| `research_portfolio` | Integer key alignment of reversed risk rows, turnover, 10 bps fees, NAV and attribution | 1 |
+| `research_snapshot_float32` | Snapshot report with independently shuffled holdings and returns, float32 codes from zero | 1 |
+| `research_snapshot_float32_mixed` | Same report with 600,000 added to the upper half of the codes | 1 |
+| `research_snapshot_float32_high` | Same report with float32 codes starting at 600,000 | 1 |
+| `research_snapshot_int64` | Same report with int64 codes from zero | 1 |
 | `research_selection` | Eight-block symmetric selection, 70 train/test complements and rank logits | 8 |
 | `research_hrp` | Shared-calendar validation, covariance, clustering and recursive allocation | 2 |
+
+The four snapshot cases vary only the security keys so that changes in Arrow
+grouping and join costs are visible. Each uses UTC microsecond dates, batches
+of up to 1,000 rows, rotating weights and 10 bps fees. The daily width is
+`ceil(size / 100)`, with a partial final day if needed. Use `--size 10000`
+and `--size 100000` for 100 days of 100 and 1,000 securities respectively.
 
 For smoke tests below a case's minimum, the runner raises its input size
 to the minimum and reports the actual size. Throughput counts original

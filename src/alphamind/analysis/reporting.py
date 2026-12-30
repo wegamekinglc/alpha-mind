@@ -349,6 +349,21 @@ def _portfolio_panel(table, source, drifted, fields=(), ids=()):
     return table
 
 
+def _align_float_codes(left, right):
+    """Widen only the float32 side of a mixed-precision join, after key validation."""
+
+    def widen(table):
+        code = table["code"].cast(pa.float64())
+        return table.set_column(table.schema.get_field_index("code"), "code", code)
+
+    a, b = left["code"].type, right["code"].type
+    if a == pa.float32() and b == pa.float64():
+        left = widen(left)
+    elif a == pa.float64() and b == pa.float32():
+        right = widen(right)
+    return left, right
+
+
 def _cast_key(column, dtype):
     if pa.types.is_float16(dtype):
         return pa.array(column.to_numpy().astype(np.float16))
@@ -470,6 +485,7 @@ def portfolio_report(
     fields = ["dx"] + [k for k in ("label_start", "label_end_date") if k in returns.column_names]
     positions = _portfolio_panel(original, "Holdings", drifted, ["weight"])
     returns = _portfolio_panel(returns, "Returns", drifted, fields)
+    positions, returns = _align_float_codes(positions, returns)
     if drifted and schedule is not None:
         schedule = as_arrow(schedule)
         _require_columns(schedule, ["trade_date", "period_end"], "Schedule")
@@ -554,6 +570,7 @@ def portfolio_report(
     if risk_table is None:
         return result
     risks = _portfolio_panel(as_arrow(risk_table), "Risks", drifted)
+    rows, risks = _align_float_codes(rows, risks)
     factors = [c for c in risks.column_names if c not in _KEYS]
     if not factors or set(factors) & {"fees", "idiosyncratic"}:
         raise ValueError("Provide named risk columns distinct from attribution components")

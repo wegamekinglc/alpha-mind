@@ -562,6 +562,60 @@ def test_signed_zero_aligns_across_holdings_returns_and_risks(basis):
     assert np.signbit(positions["code"].to_numpy()).tolist() == [True, False]
 
 
+def test_float32_report_and_replay_keep_narrow_keys_for_grouping(monkeypatch):
+    from alphamind.analysis import reporting
+
+    validate = reporting.validate_unique_keys
+    types = {}
+
+    def record(table, keys, source):
+        if "code" in keys:
+            types[source] = table["code"].type
+        validate(table, keys, source)
+
+    monkeypatch.setattr(reporting, "validate_unique_keys", record)
+    panel = _daily_panel(np.array([-0.0, 1.0], dtype=np.float32), weight=[1.0, 1.0])
+    risks = panel.select(["trade_date", "code"]).append_column("BETA", pa.array([1.0, 2.0]))
+    api.replay_predictions(panel.drop(["weight"]), top_n=1)
+    api.portfolio_report(panel, panel.take([1, 0]), risk_table=risks.take([1, 0]))
+    assert types == dict.fromkeys(["Predictions", "Holdings", "Returns", "Risks"], pa.float32())
+
+
+@pytest.mark.parametrize("basis", ["snapshot", "drifted"])
+@pytest.mark.parametrize("wide", ["holdings", "returns", "risks"])
+def test_mixed_float_codes_match_exactly_across_portfolio_tables(basis, wide):
+    def codes(source):
+        return np.array([0.0, 1.0], dtype=np.float64 if source == wide else np.float32)
+
+    positions = _daily_panel(codes("holdings"), weight=[1.0, 1.0])
+    returns = _daily_panel(codes("returns"), dx=np.log1p([0.1, 0.2]))
+    risks = _daily_panel(codes("risks"), BETA=[1.0, 2.0]).select(["trade_date", "code", "BETA"])
+    report = api.portfolio_report(
+        positions, returns.take([1, 0]), risk_table=risks.take([1, 0]), turnover_basis=basis
+    )
+    for name in ("positions", "security"):
+        assert report[name]["code"].equals(positions["code"])
+    np.testing.assert_allclose(report["performance"]["gross_return"], [0.1, 0.2])
+    np.testing.assert_allclose(report["exposures"]["BETA"], [1.0, 2.0])
+
+    nearby = pa.array([0.0, np.nextafter(1.0, 2.0)])
+    if wide == "risks":
+        with pytest.raises(ValueError, match="same rows"):
+            api.portfolio_report(
+                positions,
+                returns,
+                risk_table=risks.set_column(1, "code", nearby),
+                turnover_basis=basis,
+            )
+    else:
+        if wide == "holdings":
+            positions = positions.set_column(2, "code", nearby)
+        else:
+            returns = returns.set_column(2, "code", nearby)
+        with pytest.raises(ValueError, match="Missing return"):
+            api.portfolio_report(positions, returns, turnover_basis=basis)
+
+
 @pytest.mark.parametrize("dictionary", [False, True])
 def test_drifted_float16_keys_rank_by_value_and_carry_across_folds(dictionary):
     def key(values):
