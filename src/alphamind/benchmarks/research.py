@@ -77,6 +77,29 @@ def _portfolio(size):
     return partial(portfolio_report, holdings, panel, risk_table=risk, transaction_cost_bps=10.0)
 
 
+def _snapshot(size, *, dtype=np.float32, code_range="low"):
+    width = (size + 99) // 100
+    day, index = np.divmod(np.arange(size), width)
+    codes = index
+    if code_range == "high":
+        codes = index + 600000
+    elif code_range == "mixed":
+        codes = np.where(index < width // 2, index, index + 600000)
+    keys = pa.table({"trade_date": _dates(day), "code": codes.astype(dtype)})
+    weights = (index + day) % width + 1.0
+    holdings = keys.append_column("weight", pa.array(weights / np.bincount(day, weights)[day]))
+    returns = keys.append_column("label_end_date", _dates(day + 1))
+    returns = returns.append_column("dx", pa.array(np.log1p(((index + day) % 7 - 3) * 0.001)))
+
+    def shuffle(table, seed):
+        shuffled = table.take(np.random.default_rng(seed).permutation(size))
+        return pa.Table.from_batches(shuffled.to_batches(max_chunksize=1000))
+
+    return partial(
+        portfolio_report, shuffle(holdings, 42), shuffle(returns, 695), transaction_cost_bps=10.0
+    )
+
+
 def _reports(size):
     rng = np.random.default_rng(42)
     day = np.arange(size)
@@ -117,6 +140,10 @@ WORKLOADS = {
     ),
     "research_barriers": _barriers,
     "research_portfolio": _portfolio,
+    "research_snapshot_float32": _snapshot,
+    "research_snapshot_float32_mixed": partial(_snapshot, code_range="mixed"),
+    "research_snapshot_float32_high": partial(_snapshot, code_range="high"),
+    "research_snapshot_int64": partial(_snapshot, dtype=np.int64),
     "research_selection": lambda size: partial(
         probability_of_backtest_overfitting, _reports(size), n_blocks=8
     ),

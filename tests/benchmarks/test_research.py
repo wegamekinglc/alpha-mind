@@ -9,6 +9,13 @@ import pytest
 
 from alphamind.benchmarks.runner import WORKLOADS, main, run_case
 
+SNAPSHOTS = {
+    "research_snapshot_float32": (pa.float32(), [0, 1, 2, 3]),
+    "research_snapshot_float32_mixed": (pa.float32(), [0, 1, 600002, 600003]),
+    "research_snapshot_float32_high": (pa.float32(), [600000, 600001, 600002, 600003]),
+    "research_snapshot_int64": (pa.int64(), [0, 1, 2, 3]),
+}
+
 CASES = [
     "research_membership",
     "research_uniqueness",
@@ -68,7 +75,24 @@ def test_research_benchmark_operates_on_uneven_panels(case):
         assert pc.sum(result["weight"]).as_py() == pytest.approx(1.0)
 
 
-@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize("case", SNAPSHOTS)
+def test_snapshot_benchmark_aligns_independently_shuffled_returns(case):
+    run = WORKLOADS[case](399)
+    holdings, returns = run.args
+    assert not holdings["trade_date"].equals(returns["trade_date"])
+    report = run()
+    positions = report["positions"]
+    dtype, codes = SNAPSHOTS[case]
+    assert positions["code"].combine_chunks().equals(pa.array((codes * 100)[:-1], type=dtype))
+    np.testing.assert_allclose(positions["dx"][:4], np.log1p([-0.003, -0.002, -0.001, 0]))
+    performance = report["performance"]
+    assert len(performance) == 100
+    np.testing.assert_allclose(performance["turn_over"][:2], [1.0, 0.6])
+    np.testing.assert_allclose(performance["nav"][0].as_py(), 0.998)
+    assert run()["positions"].equals(positions)
+
+
+@pytest.mark.parametrize("case", [*CASES, *SNAPSHOTS])
 def test_research_smallest_smoke_reports_actual_row_count(case):
     result = run_case(case, size=1, samples=1, warmup=0)
     assert result["size"] == {
