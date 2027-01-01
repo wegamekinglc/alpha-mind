@@ -146,6 +146,17 @@ Use Arrow dates or UTC timestamps for the schedule. Plain date strings
 in `period_end` fail conversion to UTC microseconds.
 Every held name needs a finite return and any supplied end must match the
 period. Represent a cash date with zero weights and a valid period end.
+For an all-cash portfolio without risk attribution, keep the `dx`
+column even if every value is null. Both turnover modes preserve an inferred
+Arrow `null` type in `positions` and report zero contributions and NAV of one.
+
+Use consistent key types across holdings, returns and risk exposures.
+For floating-point codes, both turnover modes match by exact numeric value.
+For example, `-0.0` and `0.0` identify one security, so supplying both on
+the same date in one table creates a duplicate key. When matching `float32`
+and `float64` codes, the report widens the `float32` values for comparison.
+Even a small difference after conversion prevents a match. The
+`positions` and `security` outputs keep the holdings' floating-point code type.
 
 The result is a dictionary of Arrow tables.
 
@@ -195,8 +206,10 @@ the same day.
 The fee fraction is `turn_over * transaction_cost_bps / 10_000`. Drifted
 accounting sizes targets using pre-fee NAV and deducts fees once from cash.
 Cash can be negative, earns no interest and contributes no turnover.
-NAV must remain finite and positive immediately after fees and at period
-end. See the [two-security example](performance-attribution.md#rebalancing-to-unchanged-weights).
+Both modes require finite, positive NAV at period end. Drifted accounting
+also rejects fees that consume the entire opening NAV or more, even if
+subsequent gains would cover them. See the
+[two-security example](performance-attribution.md#rebalancing-to-unchanged-weights).
 
 ### Replay predictions across folds
 
@@ -211,8 +224,9 @@ Each distinct combination of the available `trial_id` and `path_id`
 columns starts in cash at NAV one. With neither column there is one path.
 Holdings, cash and NAV carry across `fold_id` boundaries within a path.
 Use non-null identifiers. Drifted mode also rejects NaN and empty strings
-in codes and path keys. Zero is a valid path ID. Both result tables retain
-the path keys and sort by those keys, then by date. Within a date,
+in codes and path keys. Zero is a valid path ID. Both modes treat `-0.0`
+and `0.0` as the same code, trial ID or path ID across folds. Both result
+tables retain the path keys and sort by those keys, then by date. Within a date,
 `positions` sorts by code.
 
 ### Adapt existing performance tables

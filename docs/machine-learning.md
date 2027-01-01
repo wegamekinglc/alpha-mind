@@ -273,7 +273,11 @@ Supply a `DataMeta` instance for SQL-backed calls that fetch their own inputs. I
 - `prepare_data`: read and join factors, labels, industries, and benchmarks.
 - `batch_processing`: split numerical windows into training and prediction buckets.
 
-These interfaces depend on the database data model. Pure Parquet workflows can filter dates directly with Arrow and pass tables to `fit` or `train_model`, as demonstrated by the demo.
+These interfaces use the database data model. For local files, you can
+filter dates in Arrow and pass tables to `fit` or `train_model`. The
+[Parquet demo](../examples/parquet_demo/README.md#workflow-and-code-entry-points)
+adds `label_end_date` to the processed panel and calls
+[`run_walk_forward`](#walk-forward-validation) to predict the final date.
 
 ### Prediction at the reference date
 

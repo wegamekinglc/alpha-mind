@@ -7,11 +7,14 @@ Trading-calendar functionality is located in `alphamind.data.calendar` and uses 
 ```python
 from alphamind.data.calendar import bizDatesList, isBizDay
 
-assert isBizDay("china.sse", "2026-01-05")
+assert isBizDay("china.sse", "20260105")
 dates = bizDatesList("china.sse", "2026-01-05", "2026-01-16")
 ```
 
-`bizDatesList` returns a list of `datetime.datetime` values for business days in the inclusive date range. It returns an empty list when the start date is later than the end date. Inputs may be `date`, `datetime`, `YYYY-MM-DD`, `YYYY%m%d`, or `YYYY-MM-DD HH:MM:SS` strings.
+`bizDatesList` returns a list of `datetime.datetime` values for business days
+in the inclusive date range. It returns an empty list when the start date
+is later than the end date. Pass `date` or `datetime` objects, or strings in
+`YYYY-MM-DD`, `YYYYMMDD`, or `YYYY-MM-DD HH:MM:SS` format.
 
 ## Date offsets
 
@@ -76,6 +79,7 @@ write_parquet(schedule, "schedule.parquet")
 ```python
 import numpy as np
 
+dx = np.array([0.01, -0.02])
 simple_return = np.expm1(dx)
 ```
 

@@ -28,13 +28,23 @@ Without `--output`, artifacts are written to `examples/parquet_demo/output/`. Re
 
 The synthetic data contains 254 trading days and 3,000 securities. The three-day window excludes the first two dates from subsequent training and backtesting, so the actual backtest contains 252 trading days and 756,000 holding records.
 
+The daily backtest ranks the score `0.6 * momentum + 0.4 * value` and
+uses an [absolute turnover threshold](../../docs/execution.md#thresholdexecutor)
+of 0.02. The separate final-date optimization uses the model predictions.
+`mean_variance_builder` returns weights for `optimal` and `optimal_inaccurate`
+and raises `PortfolioBuilderException` for other solver statuses. Check
+[constraint residuals](../../docs/portfolio-construction.md#feasibility-and-status)
+before using an inaccurate solution.
+
 The `dx` label is the log return from each decision date's close to the next
 trading day's close. The last decision uses a separately seeded synthetic
 next-day return for its label; that extra day does not add a price or feature
 row to the research panel. The demo's threshold-execution loop reports the
 log of one plus the executed portfolio's weighted simple return. Security
-settlement and return contributions use simple returns. The historical
-`risk_contributions.parquet` filename holds daily active factor exposures.
+settlement and return contributions use simple returns. The four quantiles
+in `analysis/quantile_returns.parquet` average the log returns directly.
+The file `analysis/risk_contributions.parquet` holds active factor
+exposures for the final date.
 
 ## Separate research study
 
@@ -313,7 +323,11 @@ The full demo command regenerates all inputs. To use your own panel, write the i
 1. Write the panel to `input/research.parquet` with `write_parquet`. Use the [input schema](../../docs/setup.md#input-data), with one row per `(trade_date, code)` and rows sorted by date and code. Supply a forward return for every row you intend to settle.
 2. Adapt the expression dictionary in `calculate_features` and keep `FEATURES` aligned with the resulting signal names. Process each date's cross-section independently in `process_features`.
 3. Before calling `optimize_latest`, supply the matching exposure, covariance, and specific-risk files. Align expected returns, benchmark weights, bounds, and risks by code.
-4. Adjust the backtest's selection count and its handling of changing universes. The demo uses the same securities in the same order every day and multiplies executed weights and returns row by row.
+4. Adjust `N_SELECTED` to fit each day's eligible universe. `run_file_backtest`
+   matches executed holdings to the current day's returns by `code`. If the
+   threshold executor keeps an earlier portfolio, every security still held
+   needs a finite return, including any name that has left the selection
+   universe. A missing return for a nonzero weight fails the NAV check.
 
 Real research also requires handling missing values, trading suspensions, listings and delistings, transaction costs, risk time horizons, and out-of-sample validation. This example demonstrates the API and data flow; it is not investment advice or a promise of returns.
 

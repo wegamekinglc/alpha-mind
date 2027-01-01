@@ -57,10 +57,15 @@ write_parquet(result, "quantile_returns.parquet")
 
 ## Factor-combination analysis
 
-`factor_analysis` calls `er_portfolio_analysis` after factor composition and returns a target-holdings table and an optional settlement table:
+`factor_analysis` calls `er_portfolio_analysis` after factor composition and
+returns a target-holdings table and an optional settlement table. By default
+it winsorizes and standardizes both before and after the optional risk
+regression. The example sets `post_process=[standardize]` to apply
+winsorization only once, as in the [preprocessing guide](data-preprocessing.md#standard-workflow).
 
 ```python
 from alphamind.analysis.factoranalysis import factor_analysis
+from alphamind.data.standardize import standardize
 
 industry = np.array(["Bank", "Auto", "Bank", "Auto", "Health", "Health"])
 benchmark = np.full(latest.num_rows, 1.0 / latest.num_rows)
@@ -72,6 +77,7 @@ weights, analysis = factor_analysis(
     benchmark=benchmark,
     method="rank",
     use_rank=2,
+    post_process=[standardize],
 )
 ```
 

@@ -67,7 +67,10 @@ Output defaults to `examples/parquet_demo/output/`. A separate temporary directo
 uv run python examples/parquet_demo/demo.py --output /tmp/alpha-mind-parquet-demo
 ```
 
-In a fresh output directory, the command prints `Created 20 Parquet artifacts` and the result manifest. The example uses fixed random seeds, so its inputs and principal outputs are reproducible. Small floating-point differences between solvers are normal.
+In a fresh output directory, the command prints `Created 20 Parquet artifacts`
+and the manifest schema. [Read the manifest](#output-directory) to see the
+file names and row counts. The example uses fixed random seeds. Small
+floating-point differences between solvers are normal.
 
 ## Features covered by the demo
 
@@ -77,12 +80,12 @@ In a fresh output directory, the command prints `Created 20 Parquet artifacts` a
 | Trading calendar | dal-python and `makeSchedule` | `calendar/schedule.parquet` |
 | Factor calculation | calc-flow, `CSRank`, `CSQuantiles`, `MA`, and `SHIFT` | `features/calculated.parquet` |
 | Factor preprocessing | Winsorization, standardization, and SIZE neutralization | `features/processed.parquet` |
-| Machine learning | Linear regression, Arrow features, and prediction | `model/predictions.parquet` |
-| File backtest | Ranked construction, daily execution, returns, and turnover | `backtest/*.parquet` |
-| Portfolio optimization | Factor risk model, benchmark and exposure constraints, and cvxpy | `portfolio/optimized.parquet` |
-| Execution and drift | `NaiveExecutor`, turnover, and `evolve_positions` | `portfolio/executed.parquet`, `evolved.parquet` |
-| Factor evaluation | Four-quantile returns and industry settlement | `analysis/quantile_returns.parquet`, `settlement.parquet` |
-| Risk attribution | Idiosyncratic/style return decomposition and portfolio attribution | `analysis/*attribution.parquet`, `risk_contributions.parquet` |
+| Machine learning | Walk-forward linear regression for the final date | `model/predictions.parquet` |
+| File backtest | Daily factor ranking, threshold execution, returns, and turnover | `backtest/*.parquet` |
+| Portfolio optimization | Mean-variance optimization with final-date predictions and a factor risk model | `portfolio/optimized.parquet` |
+| Execution and drift | `NaiveExecutor`, turnover, and `evolve_positions` | `portfolio/executed.parquet`, `portfolio/execution.parquet`, `portfolio/evolved.parquet` |
+| Factor evaluation | Four-quantile returns and industry settlement | `analysis/quantile_returns.parquet`, `analysis/settlement.parquet` |
+| Risk attribution | Security and portfolio return contributions and active factor exposures | `analysis/*attribution.parquet`, `analysis/risk_contributions.parquet` |
 
 The demo uses local Parquet files. Connection examples for MySQL, PostgreSQL, and ClickHouse are in the [database documentation](databases.md).
 
