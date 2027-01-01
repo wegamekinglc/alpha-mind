@@ -85,7 +85,12 @@ uv build
 uv run alphamind-benchmarks --output benchmark-results
 ```
 
-Tests use pytest, and Ruff handles both linting and formatting. The branch-coverage gate is 90%. The live database tests use `ALPHAMIND_MYSQL_URI`, `ALPHAMIND_POSTGRES_URI`, and `ALPHAMIND_CLICKHOUSE_URI`. Enable the `clickhouse` extra for the ClickHouse tests. Each backend's tests are skipped when its connection variable is unset.
+Tests use pytest, and Ruff handles both linting and formatting. The
+[coverage gate](docs/development.md#coverage-gate) requires 90% combined
+statement and branch coverage. The live database tests use
+`ALPHAMIND_MYSQL_URI`, `ALPHAMIND_POSTGRES_URI`, and `ALPHAMIND_CLICKHOUSE_URI`.
+Enable the `clickhouse` extra for the ClickHouse tests. Each backend's tests
+are skipped when its connection variable is unset.
 
 ## License
 

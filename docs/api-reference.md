@@ -95,7 +95,7 @@ The range query also accepts `include_label_window=True` for both endpoints.
 | `alphamind.analysis.quantileanalysis` | `quantile_analysis`, `er_quantile_analysis` |
 | `alphamind.analysis.factoranalysis` | `factor_analysis`, `er_portfolio_analysis` |
 | `alphamind.analysis.crosssetctions` | `cross_section_analysis`, `cs_impl` |
-| `alphamind.analysis.calculators` | `calculate_turn_over` |
+| `alphamind.analysis.calculators` | `calculate_turn_over(pos_table)` returns [daily turnover for each weight column](performance-attribution.md#turnover) |
 | `alphamind.analysis.riskanalysis` | `risk_analysis` with optional `return_factor_returns=True` |
 | `alphamind.analysis.reporting` | `return_report`, `portfolio_report`, `replay_predictions`, `intraday_period_report` |
 | `alphamind.analysis.experiments` | `compare_predictions`, `block_mean_interval`, `out_of_sample_importance` |

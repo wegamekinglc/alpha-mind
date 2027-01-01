@@ -2,17 +2,27 @@
 
 ## Portfolio settlement
 
-`simple_settle` calculates weight-and-return contributions and summarizes them by industry and in total:
+`simple_settle` summarizes one cross-section by industry and in total.
+Keep weights, returns, group labels and benchmark weights in the same
+security order. This example uses simple returns for A, B, C and D.
 
 ```python
+import numpy as np
+
 from alphamind.settlement.simplesettle import simple_settle
 
+weights = np.array([0.375, 0.125, 0.375, 0.125])
+benchmark_weights = np.full(4, 0.25)
+simple_returns = np.array([0.04, 0.01, -0.02, -0.03])
+industry = ["Bank", "Bank", "Auto", "Auto"]
 result = simple_settle(
     weights,
-    dx_return,
+    simple_returns,
     groups=industry,
     benchmark=benchmark_weights,
 )
+assert result["industry"].to_pylist() == ["Auto", "Bank", "total"]
+assert np.isclose(result["er"][-1].as_py(), 0.005)
 ```
 
 The output is an Arrow table:
@@ -25,29 +35,43 @@ When `benchmark` is supplied, `weights - benchmark` is used as net weight; other
 
 ## Turnover
 
+The two dates below arrive out of order. Code zero remains in the
+portfolio while code 2 replaces code 1.
+
 ```python
+from datetime import date
+
 import pyarrow as pa
 
 from alphamind.analysis.calculators import calculate_turn_over
 
+first, second = date(2026, 1, 5), date(2026, 1, 6)
 positions = pa.table(
     {
-        "trade_date": dates,
-        "code": codes,
-        "weight": weights,
-        "benchmark_weight": benchmark_weights,
+        "trade_date": [second, first, second, first],
+        "code": pa.array([0.0, 1.0, 2.0, -0.0], type=pa.float32()),
+        "weight": [0.75, 0.5, 0.25, 0.5],
+        "benchmark_weight": [0.75, 0.25, 0.25, 0.75],
     }
 )
 turnover = calculate_turn_over(positions)
+assert turnover["weight"].to_pylist() == [1.0, 1.0]
+assert turnover["benchmark_weight"].to_pylist() == [1.0, 0.5]
 ```
 
-A separate turnover series is calculated for every column other than `trade_date` and `code`. The formula is:
+`calculate_turn_over` returns an Arrow table with one row per date in
+chronological order. Each column other than `trade_date` and `code` produces
+a separate `float64` series of `sum(abs(current_weight - previous_weight))`.
+The first period starts in cash. Absent securities have weight zero.
+On the second date, the portfolio adds 0.25 to code zero, sells 0.5 of
+code 1 and buys 0.25 of code 2. The benchmark keeps 0.75 in code zero
+and moves only 0.25 from code 1 to code 2. Changing the sign of a zero
+code adds no turnover.
 
-```text
-sum(abs(current_weight - previous_weight))
-```
-
-Use one row per date and security. The Arrow result has one row per date, in chronological order. The first period is measured against an empty portfolio, and securities that disappear or appear are assigned zero weight as needed. Executors use the same full L1 convention.
+Use one row per date and security. For repeated keys with finite weights,
+`calculate_turn_over` uses the last value for each weight column.
+[`portfolio_report`](research-validation.md#portfolio-accounting) rejects
+duplicate keys.
 
 ### Rebalancing to unchanged weights
 
@@ -174,8 +198,10 @@ in cash. This check applies once across all periods and is skipped if
 there are no trades. All fills on each later bar must share a finite,
 positive `open_nav`.
 
-The report checks both ratios above to absolute tolerance `1e-12`.
-Positive turnover requires a fill even for a tiny residual trade. A bar
+The report sums absolute trade amounts and fees with `math.fsum` for each
+bar, so reordering fills in a large basket preserves reconciliation. It
+checks both ratios above with absolute tolerance `1e-12` and zero relative
+tolerance. Positive turnover requires a fill even for a tiny residual trade. A bar
 without fills must have exactly zero turnover and cost. When both tables
 include `signal_timestamp`, each fill must agree with performance and
 point to the preceding bar. When both `fill_price` and `quantity_delta`
@@ -192,14 +218,30 @@ or reconstruct it from cash, holdings and opening prices.
 
 ## Security-level risk attribution
 
+Reuse the weights and simple returns from [portfolio settlement](#portfolio-settlement).
+Here the exposure rows arrive in reverse order.
+
 ```python
+from datetime import date
+
+import pyarrow as pa
+
 from alphamind.analysis.riskanalysis import risk_analysis
 
+keys = {"trade_date": [date(2026, 1, 5)] * 4, "code": ["A", "B", "C", "D"]}
+active_positions = pa.table({**keys, "weight": weights - benchmark_weights})
+return_table = pa.table({**keys, "return": simple_returns})
+risk_exposure = pa.table(
+    {**keys, "BETA": [1.0, 1.1, 0.9, 1.2], "SIZE": [-0.4, 0.2, 0.3, -0.1]}
+).take([3, 2, 1, 0])
 explained, exposure = risk_analysis(
     net_weights=active_positions,
     next_bar_returns=return_table,
     risk_table=risk_exposure,
 )
+assert explained["code"].equals(active_positions["code"])
+assert np.isclose(exposure["BETA"][0].as_py(), -0.05)
+assert np.isclose(exposure["SIZE"][0].as_py(), -0.025)
 ```
 
 Use matching row counts. Tables with both keys align to holdings by `trade_date` and `code`. Inputs without complete keys must follow the holdings order.
@@ -230,6 +272,7 @@ from alphamind.data.arrow import to_numpy
 
 values = to_numpy(attribution, ["idiosyncratic", "BETA", "SIZE"], dtype=float)
 assert np.isfinite(values).all()
+assert np.isclose(values.sum(), (weights - benchmark_weights) @ simple_returns)
 ```
 
 Practical checks should also include:
@@ -240,4 +283,6 @@ Practical checks should also include:
 4. Whether risk-return decomposition covers every non-key column.
 5. Whether summed return contributions reconcile with an independently calculated `weight @ return`.
 
-The demo generates security-level, risk-exposure, and daily portfolio attribution results.
+The [Parquet demo](../examples/parquet_demo/README.md#workflow-and-code-entry-points)
+writes security contributions, factor exposures and portfolio attribution
+for its final decision date.

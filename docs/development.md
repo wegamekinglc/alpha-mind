@@ -50,7 +50,11 @@ uv run pytest \
   --cov-report=html
 ```
 
-The configuration enables branch coverage and sets `fail_under = 90`. The command fails below 90%. HTML reports are written to `htmlcov/` and XML to `coverage.xml`; these local artifacts are not committed.
+The [coverage configuration](../pyproject.toml) enables branch measurement
+and sets `fail_under = 90`. The gate applies to the **total** percentage.
+Coverage.py divides the number of executed statements and branches by the
+total number of statements and branches. The command writes HTML reports
+to `htmlcov/` and XML to `coverage.xml`. Keep these local artifacts out of Git.
 
 Improve coverage by testing real behavior, error boundaries, and cross-backend differences rather than accumulating lines through assertion-free calls. The Parquet demo's end-to-end pytest actually executes the command and checks optimized weights, backtest row counts, and attribution schemas.
 
