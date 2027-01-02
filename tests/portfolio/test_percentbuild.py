@@ -5,9 +5,52 @@ Created on 2017-5-4
 """
 
 import numpy as np
+import pytest
 from scipy.stats import rankdata
 
 from alphamind.portfolio.percentbuilder import percent_build
+
+
+def test_strict_percent_uses_original_group_size_and_allows_zero():
+    scores = np.array([4.0, 3.0, 2.0, 1.0])
+    groups = np.array([1, 1, 2, 2])
+    ok = np.array([True, False, True, True])
+    chosen = percent_build(scores, 0.5, groups, ok, strict_eligibility=True)
+    np.testing.assert_array_equal(chosen, [1, 0, 1, 0])
+    with pytest.raises(ValueError, match="group 1.*column 0.*2.*1"):
+        percent_build(scores, 1.0, groups, ok, strict_eligibility=True)
+    for p in [0.0, 0.49]:
+        np.testing.assert_array_equal(
+            percent_build(scores, p, groups, np.zeros(4, bool), strict_eligibility=True),
+            np.zeros(4),
+        )
+    with pytest.raises(ValueError, match="all.*column 0.*1.*0"):
+        percent_build(scores, 0.25, masks=np.zeros(4, bool), strict_eligibility=True)
+    legacy = percent_build(scores, 1.0, groups, ok)
+    np.testing.assert_array_equal(legacy, np.ones(4))
+    np.testing.assert_array_equal(
+        legacy, percent_build(scores, 1.0, groups, ok, strict_eligibility=False)
+    )
+
+
+def test_strict_percent_excludes_missing_scores_without_reducing_quota():
+    scores = np.ma.array([0.0, 1.0], mask=[True, False])
+    np.testing.assert_array_equal(percent_build(scores, 0.5, strict_eligibility=True), [0.0, 1.0])
+    with pytest.raises(ValueError, match="column 0 requires 2, eligible 1"):
+        percent_build(scores, 1.0, strict_eligibility=True)
+
+
+def test_strict_percent_rejects_invalid_proportions():
+    for p in (False, "1", -0.1, 1.1, np.inf, np.nan, np.timedelta64(1, "D")):
+        with pytest.raises(ValueError, match="percent"):
+            percent_build(np.ones(2), p, strict_eligibility=True)
+
+
+def test_strict_percent_quota_does_not_overflow_a_narrow_scalar():
+    scores = np.arange(130)
+    np.testing.assert_array_equal(
+        percent_build(scores, np.int8(1), strict_eligibility=True), np.ones(130)
+    )
 
 
 class TestPercentBuild:

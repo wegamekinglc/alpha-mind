@@ -17,9 +17,10 @@ signals and returns provide no evidence of market predictability.
 
 - Each date uses cross-sectional ranks of synthetic inputs, winsorization,
   standardization, and residualization against industry indicators and size.
-  The example assumes observable signals at the decision close and measures
-  the next close-to-close return. Actual trading requires a feasible signal
-  cutoff, fill model and publication history.
+  The example uses signals from the close and measures the next
+  close-to-close return. These prices are marks for a research comparison.
+  Actual trading requires a feasible signal cutoff, fill model and
+  publication history.
 - Development uses the first 56 dates, an initial 32-date history and
   three 8-date test blocks. Models include value alone, value plus momentum,
   a random forest, a fixed score and a seeded noise control.
@@ -47,7 +48,15 @@ signals and returns provide no evidence of market predictability.
   date. They compare original scores, doubled fees, one-session delayed
   scores and exclusion of the Auto industry. In `cpcv/`, `performance.parquet`
   uses snapshot turnover. A second replay writes `drifted.parquet` for the
-  same five paths with [drifted turnover](#turnover-after-market-moves).
+  same five paths with [drifted turnover](#turnover-after-market-moves)
+  and a [publication check](#check-return-publication-times).
+
+Only the CPCV input includes explicit times. Features arrive at the
+synthetic close (07:00 UTC) and the decision follows at 07:01 UTC.
+The label is `dx` itself, available at 07:00 UTC on `label_end_date`,
+the next trading day. The study saves these times in
+`development/cpcv/predictions.parquet`. Walk-forward fits keep their
+[date-only training cutoff](machine-learning.md#walk-forward-validation).
 
 ```python
 from pathlib import Path
@@ -96,12 +105,26 @@ to one date. The runner clones scikit-learn estimators from their parameters
 so an existing warm-start fit cannot carry trees into a fold.
 
 ```python
+from datetime import timedelta
+
+import pyarrow.compute as pc
+
 panel = am.read_parquet(root.parent / "panel.parquet").slice(0, 56 * 60)
+close = timedelta(hours=7)
+features_at = pc.add(panel["trade_date"], close)
+panel = panel.append_column("feature_available_at", features_at)
+panel = panel.append_column("decision_at", pc.add(features_at, timedelta(minutes=1)))
+panel = panel.append_column("label_available_at", pc.add(panel["label_end_date"], close))
 model = am.LinearRegression(features=["value", "momentum"])
 run = am.run_cpcv(panel, model, trial_id="paths", n_groups=6, test_groups=2, embargo=1)
 options = dict(top_n=12, transaction_cost_bps=10)
 paths = am.replay_predictions(run["predictions"], **options)
-drifted = am.replay_predictions(run["predictions"], turnover_basis="drifted", **options)
+drifted = am.replay_predictions(
+    run["predictions"],
+    turnover_basis="drifted",
+    return_available_at_col="label_available_at",
+    **options,
+)
 assert paths["positions"].equals(drifted["positions"])
 assert drifted["performance"].num_rows == 5 * 56
 assert not paths["performance"]["turn_over"].equals(drifted["performance"]["turn_over"])
@@ -195,9 +218,9 @@ decision and must be no later than `period_end`. These closed windows
 must be disjoint. Supplied `label_start` values on held and regression
 rows must match the scheduled starts.
 
-Use drifted turnover only with complete holding-period returns known by
-the next rebalance. The report cannot verify publication times. If supplied,
-`label_start` is the first return observation. In drifted mode it must agree
+Use drifted turnover only with complete holding-period returns available
+before the next rebalance. The optional `label_start` marks the first
+return observation. In drifted mode it must agree
 across held and regression rows for the date and fall in
 `(trade_date, period_end]`. A one-observation window can start and end on
 the same day.
@@ -210,6 +233,77 @@ Both modes require finite, positive NAV at period end. Drifted accounting
 also rejects fees that consume the entire opening NAV or more, even if
 subsequent gains would cover them. See the
 [two-security example](performance-attribution.md#rebalancing-to-unchanged-weights).
+
+### Check return publication times
+
+With `turnover_basis="drifted"`, set `return_available_at_col` to the
+name of the column recording when each `dx` became available. The default
+(`None`) skips the check and requires no timestamps. A blank name or a
+column name with snapshot turnover raises `ValueError`. Reuse
+`label_available_at` only when the model label and `dx` become available
+together. Otherwise supply a separate return timestamp.
+
+| Function | Where to supply the times | Which rows set the daily cutoff |
+| --- | --- | --- |
+| `portfolio_report` | Put `decision_at` in `positions` and the publication column alongside `dx` in `returns`, or both in `positions` when omitting `returns`. | All positions on the date, including zero weights. Keep those rows if they can move the cutoff earlier. |
+| `replay_predictions` | Include both columns in `predictions`. | All predictions for that trial and path across folds, including unselected rows and null or nonfinite scores. |
+
+For a direct report, `positions` and `returns` must each describe a single
+path. Each `trial_id` or `path_id` column present must have one valid value
+throughout its table. Shared identifiers must match before joining by
+`(trade_date, code)`. A common returns table can omit both identifiers.
+
+Each time column must appear exactly once and have a timezone-aware
+Arrow timestamp type, even if all releases are null. Every `decision_at`
+must be present and fall on its `trade_date` in UTC. For every nonzero
+holding with a following decision, the release must fall in this interval.
+This includes shorts and names sold at the next decision.
+
+```text
+period_end <= return publication time < earliest decision_at on the next date
+```
+
+For example, if the period ends on January 6 at midnight UTC and the
+earliest decision is 09:30 UTC+08, a release at 08:00 or 09:29 local
+time passes. A 09:30 release fails. An unselected prediction at 09:28
+would also rule out the 09:29 release. The report raises `ValueError`
+without substituting another security.
+
+All decisions and checked publication values must be non-null and convert
+losslessly to UTC microseconds. Only the publication values may be null
+or have sub-microsecond precision on zero-weight rows, unselected
+predictions and the last date of each path.
+The usual return and risk attribution requirements still apply. The check
+adds no columns to either output table.
+
+#### Preserve identifier precision
+
+With the publication check enabled, both functions preserve Arrow decimal
+`code`, `trial_id` and `path_id` values. Use the same key types, including
+decimal precision and scale, across positions, returns and risk exposures.
+For example, codes `2**53` and `2**53 + 1` identify different securities.
+A return for one cannot settle the other. Switching the entire portfolio
+between them at flat prices and zero fees gives turnover `[1, 2]`.
+
+Pass the original Arrow inputs directly. Without the check, plain decimal
+keys follow the usual [conversion to float64](arrow-data.md#type-normalization),
+which can collapse these two codes into one. Alpha-Mind's file helpers and
+`as_arrow` also perform that conversion. If you use those helpers, store
+precise identifiers as strings before writing. The report cannot recover
+digits already lost.
+
+The check converts plain `binary`, `large_binary` and `large_string`
+identifiers to UTF-8 `string`. Empty identifiers, including `b""`, raise
+`ValueError`. Dictionary keys compare by decoded value. Both functions
+restore the input dictionary type for `positions.code`. `replay_predictions`
+also restores dictionary types for `trial_id` and `path_id` in both
+`positions` and `performance`.
+
+With `risk_table` and the publication check enabled, `portfolio_report`
+restores the dictionary type in `security.code` only for decimal and
+floating-point codes. For example, dictionary-encoded string codes keep
+their dictionary type in `positions.code` and appear as plain `string`
+in `security.code`.
 
 ### Replay predictions across folds
 

@@ -81,7 +81,7 @@ so the second turnover is zero. To measure the trades needed to restore
 equal weights, use [drifted turnover](research-validation.md#turnover-after-market-moves).
 
 ```python
-from datetime import date
+from datetime import date, datetime, timezone
 from math import isclose, log1p
 
 import pyarrow as pa
@@ -89,10 +89,14 @@ import pyarrow as pa
 from alphamind.api import portfolio_report
 
 first, second, end = (date(2026, 1, d) for d in (5, 6, 7))
+decision = datetime(2026, 1, 5, 7, 1, tzinfo=timezone.utc)
+released = datetime(2026, 1, 6, 7, 0, tzinfo=timezone.utc)
 holdings = pa.table(
     {
         "trade_date": [first, first, second, second],
         "label_end_date": [second, second, end, end],
+        "decision_at": [decision] * 2 + [decision.replace(day=6)] * 2,
+        "published_at": [released, released, None, None],
         "code": ["A", "B"] * 2,
         "weight": [0.5] * 4,
         "dx": [log1p(0.2), log1p(-0.2), 0.0, 0.0],
@@ -100,12 +104,19 @@ holdings = pa.table(
 )
 fees = dict(transaction_cost_bps=10)
 snapshot = portfolio_report(holdings, **fees)["performance"]
-drifted = portfolio_report(holdings, turnover_basis="drifted", **fees)["performance"]
+drifted = portfolio_report(
+    holdings, turnover_basis="drifted", return_available_at_col="published_at", **fees
+)["performance"]
 assert snapshot["turn_over"].to_pylist() == [1.0, 0.0]
 assert isclose(snapshot["nav"][-1].as_py(), 0.999)
 assert isclose(drifted["turn_over"][1].as_py(), 0.2 / 0.999)
 assert isclose(drifted["nav"][-1].as_py(), 0.9988)
 ```
+
+Both January 5 returns arrive at 07:00 UTC on January 6. The
+[publication check](research-validation.md#check-return-publication-times)
+would fail if either arrived at the 07:01 decision. The last returns
+still enter NAV, but no later decision needs their publication times.
 
 After the first fee, cash is −0.001. The securities are worth 0.6 and
 0.4 at the next decision. Each new target is worth `0.999 / 2 = 0.4995`.
@@ -209,12 +220,74 @@ are present, price must be positive and their product must match
 `notional_delta`. This product and the compounded closing NAV use
 `rtol=1e-9` and `atol=1e-12`.
 
-**Later opening valuations come from the fills.** A gap can make the prior
-close an invalid substitute, as in the sale above. Scaling every quantity,
-notional, fee and opening NAV on a later bar by the same positive factor
-can preserve all these checks while changing the period totals. To verify
-absolute amounts independently, compare against a separate opening valuation
-or reconstruct it from cash, holdings and opening prices.
+With only three tables, scaling every quantity, notional, fee and opening
+NAV on a later bar by the same factor can preserve both ratios while
+changing period totals. [Supply quotes and closing positions](strategy-backtesting.md#verify-opening-nav)
+to check each fill against an independent opening valuation. For signed
+weights `w` from the previous close, the calculation includes cash.
+
+```text
+open_nav = previous_nav * ((1 - sum(w)) + sum(w * current_open / previous_close))
+```
+
+In the gap example, the previous close left −0.0005 in cash and 0.01
+shares of A. At 120 the opening NAV is `-0.0005 + 0.01 * 120 = 1.1995`.
+Doubling that value and all the trade amounts would now raise `ValueError`.
+
+- Each bar's finite, nonnegative `leverage` must be positive exactly when
+  any closing weight is nonzero. Even a tiny holding counts. The sum of
+  absolute weights and the reconstructed opening NAV use `rtol=1e-9` and
+  `atol=1e-12`. The first traded bar still requires exactly 1.0.
+- Each `fill_price`, when supplied, must equal the execution bar's `open`
+  **exactly** after conversion to `float64`, even without `quantity_delta`.
+  With just the five required fill columns, the report still checks the
+  quote key and opening NAV. It cannot verify an omitted execution price.
+
+### When closing weights lose precision
+
+The optional opening NAV check can reject an unmodified replay. In this
+zero-fee example the first target buys 0.9 shares of A at 1, leaving 0.1
+in cash. A closes at 100 million and reopens at 1. The replay still holds
+0.9 shares, so the opening NAV before the second trade is exactly 1.
+
+```python
+from datetime import date, datetime, timezone
+
+import numpy as np
+import pyarrow as pa
+
+from alphamind.api import intraday_period_report, run_intraday_backtest
+
+times = [datetime(2026, 1, 6, 1, m, tzinfo=timezone.utc) for m in (31, 32, 33)]
+bars = pa.table(
+    {"timestamp": times, "code": ["A"] * 3, "open": [1.0] * 3, "close": [1.0, 1e8, 1e8]}
+)
+targets = pa.table({"timestamp": times[:2], "code": ["A"] * 2, "weight": [0.9, 0.5]})
+periods = pa.table(
+    {
+        "timestamp": times,
+        "trade_date": [date(2026, 1, 5)] * 3,
+        "period_end": [date(2026, 1, 6)] * 3,
+    }
+)
+performance, positions, fills = run_intraday_backtest(bars, targets, return_fills=True)
+assert fills["open_nav"][-1].as_py() == 1.0
+assert intraday_period_report(performance, fills, periods).num_rows == 1
+with np.testing.assert_raises_regex(ValueError, "open_nav"):
+    intraday_period_report(performance, fills, periods, bars=bars, closing_positions=positions)
+```
+
+The second bar closes with NAV `90000000.1` and a stored `float64` weight
+of `0.9999999988888889`. Inferring cash as `(1 - weight) * nav` magnifies
+the rounding error. The report reconstructs `0.999999998393141` at the
+next open. The gap of about `1.607e-9` exceeds the allowed `1.001e-9`.
+Changing the first target to 1.0 leaves no cash and the check passes.
+
+The report scales extreme price ratios to avoid intermediate overflow.
+More precise arithmetic cannot recover digits lost in the stored weight.
+To investigate a mismatch, compare the fill with cash plus the carried
+quantities valued at the new opening prices. The three-table report uses
+the supplied opening NAV and cannot independently confirm it.
 
 ## Security-level risk attribution
 

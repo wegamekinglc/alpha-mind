@@ -1,6 +1,7 @@
 """An offline model comparison on a small, balanced slice of the synthetic generator."""
 
 import argparse
+from datetime import timedelta
 from pathlib import Path
 
 import numpy as np
@@ -156,8 +157,17 @@ def diagnostics(panel, output, runs, rank, options):
         ),
     )
     save(output / "allocation", **am.rolling_allocations(rank, lookback=10))
+    # Only the CPCV replay models intraday availability. The target is dx itself,
+    # published at the next synthetic close, one minute before that day's decision.
+    close = timedelta(hours=7)  # 15:00 UTC+08
+    features_at = pc.add(panel["trade_date"], close)
+    cpcv_panel = panel.append_column("feature_available_at", features_at)
+    cpcv_panel = cpcv_panel.append_column("decision_at", pc.add(features_at, timedelta(minutes=1)))
+    cpcv_panel = cpcv_panel.append_column(
+        "label_available_at", pc.add(panel["label_end_date"], close)
+    )
     paths = am.run_cpcv(
-        panel,
+        cpcv_panel,
         model_set()["linear"],
         trial_id="cpcv",
         n_groups=6,
@@ -168,7 +178,12 @@ def diagnostics(panel, output, runs, rank, options):
     # Replay whole paths so a fold boundary never resets holdings to cash.
     replay = dict(top_n=TOP, transaction_cost_bps=COST)
     snapshot = am.replay_predictions(paths["predictions"], **replay)
-    drifted = am.replay_predictions(paths["predictions"], turnover_basis="drifted", **replay)
+    drifted = am.replay_predictions(
+        paths["predictions"],
+        turnover_basis="drifted",
+        return_available_at_col="label_available_at",
+        **replay,
+    )
     save(output / "cpcv", **snapshot, drifted=drifted["performance"])
     events = am.meta_labels(linear, transaction_cost_bps=2 * COST)
     meta = am.run_walk_forward(
@@ -204,7 +219,7 @@ def diagnostics(panel, output, runs, rank, options):
 def compare(panel, output, settings, holdout):
     options = dict(
         output_dir=output,
-        code_version="research-v1",
+        code_version="research-v2",
         data_version="synthetic-20261123",
         hypothesis="Does momentum add information to value after industry and size controls?",
         metadata=dict(

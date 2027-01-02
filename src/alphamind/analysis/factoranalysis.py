@@ -5,6 +5,7 @@ Created on 2017-5-25
 @author: cheng.li
 """
 
+import math
 from typing import Optional, Tuple, Union
 
 import numpy as np
@@ -14,6 +15,7 @@ from alphamind.data.arrow import to_numpy
 from alphamind.data.processing import factor_processing
 from alphamind.data.standardize import standardize
 from alphamind.data.winsorize import winsorize_normal
+from alphamind.portfolio._eligibility import check_strict_eligibility
 from alphamind.portfolio.constraints import Constraints, LinearConstraints
 from alphamind.portfolio.linearbuilder import linear_builder
 from alphamind.portfolio.longshortbulder import long_short_builder
@@ -33,6 +35,8 @@ def factor_analysis(
     is_tradable: Optional[np.ndarray] = None,
     constraints: Optional[Constraints] = None,
     method="risk_neutral",
+    *,
+    strict_eligibility: bool = False,
     **kwargs,
 ) -> Tuple[pa.Table, Optional[pa.Table]]:
     if "pre_process" in kwargs:
@@ -61,6 +65,7 @@ def factor_analysis(
         benchmark,
         is_tradable,
         method,
+        strict_eligibility=strict_eligibility,
         **kwargs,
     )
 
@@ -74,6 +79,8 @@ def er_portfolio_analysis(
     benchmark: Optional[np.ndarray] = None,
     is_tradable: Optional[np.ndarray] = None,
     method="risk_neutral",
+    *,
+    strict_eligibility: bool = False,
     **kwargs,
 ) -> Tuple[pa.Table, Optional[pa.Table]]:
     target, analysis, _ = _er_portfolio_analysis(
@@ -85,6 +92,7 @@ def er_portfolio_analysis(
         benchmark,
         is_tradable,
         method,
+        strict_eligibility=strict_eligibility,
         **kwargs,
     )
     return target, analysis
@@ -99,8 +107,27 @@ def _er_portfolio_analysis(
     benchmark=None,
     is_tradable=None,
     method="risk_neutral",
+    *,
+    strict_eligibility=False,
     **kwargs,
 ):
+    check_strict_eligibility(strict_eligibility)
+    if strict_eligibility:
+        if method != "rank" or "groups" in kwargs:
+            raise ValueError("strict_eligibility requires method='rank' without groups")
+        if "use_rank" not in kwargs:
+            raise ValueError("strict_eligibility requires use_rank")
+        if er.ndim != 1 and not (er.ndim == 2 and er.shape[1] == 1):
+            raise ValueError("rank analysis requires one score per row")
+        if np.ma.is_masked(benchmark):
+            raise ValueError("benchmark cannot contain missing weights")
+        benchmark = np.asarray(benchmark)
+        if (
+            benchmark.shape != (len(er),)
+            or benchmark.dtype.kind not in "iuf"
+            or not np.isfinite(benchmark).all()
+        ):
+            raise ValueError("benchmark must contain one finite weight per row")
     er = er.flatten()
 
     def create_constraints(benchmark, **kwargs):
@@ -142,11 +169,27 @@ def _er_portfolio_analysis(
             raise ValueError("linear programming optimizer in status: {0}".format(status))
 
     elif method == "rank":
-        weights = (
-            rank_build(er, use_rank=kwargs["use_rank"], masks=is_tradable).flatten()
-            * benchmark.sum()
-            / kwargs["use_rank"]
-        )
+        selected = rank_build(
+            er,
+            use_rank=kwargs["use_rank"],
+            masks=is_tradable,
+            strict_eligibility=strict_eligibility,
+        ).flatten()
+        if strict_eligibility:
+            # Accumulate independently of the input's integer or float width.
+            try:
+                budget = (
+                    float(sum(map(int, benchmark)))
+                    if benchmark.dtype.kind in "iu"
+                    else math.fsum(benchmark)
+                )
+            except OverflowError as exc:
+                raise ValueError("benchmark total must be finite") from exc
+            if not math.isfinite(budget):
+                raise ValueError("benchmark total must be finite")
+        else:
+            budget = benchmark.sum()
+        weights = selected * budget / kwargs["use_rank"]
     elif method == "ls" or method == "long_short":
         weights = long_short_builder(er).flatten()
     elif method == "mv" or method == "mean_variance":

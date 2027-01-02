@@ -105,28 +105,48 @@ The range query also accepts `include_label_window=True` for both endpoints.
 
 Note that `crosssetctions` is a historical spelling in the current source. See [Factor analysis](factor-analysis.md) and [Performance attribution](performance-attribution.md) for details.
 
+### Ranked analysis
+
+Both functions are available from `alphamind.api` and return a pair of
+Arrow tables, with `None` in place of settlement when `detail_analysis=False`.
+
+```text
+factor_analysis(factors, factor_weights, industry, d1returns=None, detail_analysis=True,
+                benchmark=None, risk_exp=None, is_tradable=None, constraints=None,
+                method="risk_neutral", *, strict_eligibility=False, **kwargs)
+er_portfolio_analysis(er, industry, dx_return, constraints=None, detail_analysis=True,
+                      benchmark=None, is_tradable=None, method="risk_neutral", *,
+                      strict_eligibility=False, **kwargs)
+```
+
+With `method="rank"`, set `strict_eligibility=True` to require `use_rank`
+finite, tradable scores across the [whole cross-section](factor-analysis.md#strict-ranked-selection).
+
 ### Reporting
 
 These functions are also exported from `alphamind.api`.
 
 | Signature | Arrow result |
 | --- | --- |
-| `portfolio_report(positions, returns=None, *, transaction_cost_bps=0.0, schedule=None, risk_table=None, turnover_basis="snapshot")` | Dictionary of `performance` and `positions` tables for one path, plus four [attribution tables](research-validation.md#portfolio-accounting) with `risk_table` |
-| `replay_predictions(predictions, *, top_n, transaction_cost_bps=0.0, turnover_basis="snapshot")` | Dictionary of `performance` and `positions` tables for [equal-weight selections by trial and path](research-validation.md#replay-predictions-across-folds) |
+| `portfolio_report(positions, returns=None, *, transaction_cost_bps=0.0, schedule=None, risk_table=None, turnover_basis="snapshot", return_available_at_col=None)` | Dictionary of `performance` and `positions` tables for one path, plus four [attribution tables](research-validation.md#portfolio-accounting) with `risk_table` |
+| `replay_predictions(predictions, *, top_n, transaction_cost_bps=0.0, turnover_basis="snapshot", return_available_at_col=None)` | Dictionary of `performance` and `positions` tables for [equal-weight selections by trial and path](research-validation.md#replay-predictions-across-folds) |
 | `return_report(performance, *, source, transaction_cost_bps=0.0, schedule=None, diagnostics=None)` | [Performance table](research-validation.md#adapt-existing-performance-tables) for `"rank"`, `"strategy"` or `"intraday"` (one row per bar) |
-| `intraday_period_report(performance, fills, periods)` | [One row per mapped period](strategy-backtesting.md#intraday-period-reports) with net returns, NAV, turnover and fees |
+| `intraday_period_report(performance, fills, periods, *, bars=None, closing_positions=None)` | [One row per mapped period](strategy-backtesting.md#intraday-period-reports) with net returns, NAV, turnover and fees |
 
 `"snapshot"` compares consecutive targets. Set `turnover_basis="drifted"`
 to [rebalance from realized holdings](research-validation.md#turnover-after-market-moves)
-over contiguous periods.
+over contiguous periods. Only this mode accepts a column name in
+`return_available_at_col` to [check return publication times](research-validation.md#check-return-publication-times).
+For intraday reports, pass `bars` and `closing_positions` together to
+[verify opening NAV and execution prices](strategy-backtesting.md#verify-opening-nav).
 
 ## Risk and portfolios
 
 | Module | API |
 | --- | --- |
 | `alphamind.portfolio.riskmodel` | `RiskModel`, `FullRiskModel`, `FactorRiskModel` |
-| `alphamind.portfolio.rankbuilder` | `rank_build` |
-| `alphamind.portfolio.percentbuilder` | `percent_build` |
+| `alphamind.portfolio.rankbuilder` | `rank_build(er, use_rank, groups=None, masks=None, *, strict_eligibility=False)` |
+| `alphamind.portfolio.percentbuilder` | `percent_build(er, percent, groups=None, masks=None, *, strict_eligibility=False)` |
 | `alphamind.portfolio.longshortbulder` | `long_short_builder` |
 | `alphamind.portfolio.linearbuilder` | `linear_builder` |
 | `alphamind.portfolio.meanvariancebuilder` | `mean_variance_builder`, `target_vol_builder` |
@@ -134,6 +154,9 @@ over contiguous periods.
 | `alphamind.portfolio.constraints` | `BoundaryDirection`, `BoundaryType`, `BoundaryImpl`, `BoxBoundary`, `LinearConstraints`, `create_box_bounds`; legacy `Constraints` |
 | `alphamind.portfolio.hrp` | `hierarchical_risk_parity`, `rolling_allocations` |
 | `alphamind.portfolio.evolver` | `evolve_positions` |
+
+Import the [rank and percentage builders](portfolio-construction.md#ranked-and-percentage-portfolios)
+from their modules. They return NumPy selection indicators for each group and signal.
 
 `longshortbulder` is also a historical spelling in the current source. All numerical optimizer classes default to reusable DPP models with Clarabel; call `solve(...)` to update parameters on a cached instance. See [Risk models](risk-models.md) and [Portfolio construction](portfolio-construction.md) for details.
 

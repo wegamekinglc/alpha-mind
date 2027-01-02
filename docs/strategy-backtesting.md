@@ -396,9 +396,9 @@ sessions from the UTC day. A missing bar mapping, overlapping windows
 or a fill that fails reconciliation raises `ValueError`.
 
 The report [reconciles individual bars](performance-attribution.md#what-the-period-report-verifies).
-Every fill on the first traded bar must have `open_nav == 1.0`. After
-that, you must provide accurate opening valuations, including price gaps.
-The three tables alone cannot independently establish those values.
+Every fill on the first traded bar must have `open_nav == 1.0`. By default,
+the report relies on the fills for later opening valuations. Supply the
+two optional tables below to check those values across price gaps.
 
 The result is a `pyarrow.Table` in decision order. Its first two columns
 are `trade_date` and `period_end` as UTC microsecond timestamps. The five
@@ -412,6 +412,34 @@ required schemas give an empty result with this schema.
 | `nav` | `V` |
 | `turn_over` | Sum of absolute fill amounts divided by `B` |
 | `transaction_cost` | Sum of fee amounts divided by `B` |
+
+#### Verify opening NAV
+
+Pass both `bars` and `closing_positions` by keyword. Use the original
+quotes and the **second result** of `run_intraday_backtest`, together
+with the `leverage` column in `performance`. Both optional tables may
+arrive unsorted. Each must have unique pairs of timezone-aware bar end
+`timestamp` and string `code`, matched at UTC nanosecond precision.
+
+| Input | Additional columns | Coverage |
+| --- | --- | --- |
+| `bars` | Finite positive `open` and `close` | The distinct timestamps must match the performance bars exactly. Every fill needs a quote at its execution bar. |
+| `closing_positions` | Finite signed `weight` | Each bar is a complete snapshot. Omitted codes have zero weight. A bar with no positions is all cash. Every position timestamp must appear in performance. |
+
+Every nonzero position needs its own closing quote and the open of the
+**immediately following** performance bar, even across sessions, on an
+exit or when there are no trades. The final bar needs only its own quote.
+Unrelated codes can be absent. The report checks closing leverage, each
+fill's opening NAV and any supplied `fill_price` against these inputs.
+Passing just one table, omitting a required quote or failing a check
+raises `ValueError`. The seven output columns stay the same.
+
+**A valid replay can fail this optional check.** The replay carries cash
+and quantities between bars. The report reconstructs cash from the
+stored `float64` closing weights. After an extreme price move, rounding
+can push the reconstructed opening NAV outside tolerance, even with the
+original tables. See the [0.9 target example](performance-attribution.md#when-closing-weights-lose-precision)
+for the size of the discrepancy and how to investigate it.
 
 In this example, the first period spans three bars. A buy of 1 and a
 sale of 1.2 after the break yield turnover 2.2. Summing the bar ratios
@@ -442,7 +470,7 @@ bars = pa.table(
     }
 )
 targets = pa.table({"timestamp": times[:3], "code": ["A"] * 3, "weight": [1, 0, 1]})
-performance, _, fills = am.run_intraday_backtest(
+performance, closing_positions, fills = am.run_intraday_backtest(
     bars, targets, transaction_cost_bps=10, return_fills=True
 )
 periods = pa.table(
@@ -452,7 +480,10 @@ periods = pa.table(
         "period_end": [days[1]] * 3 + days[2:],
     }
 )
-book = am.intraday_period_report(performance, fills, periods)
+book = am.intraday_period_report(
+    performance, fills, periods, bars=bars, closing_positions=closing_positions
+)
+assert book.equals(am.intraday_period_report(performance, fills, periods))
 np.testing.assert_allclose(book["turn_over"], [2.2, 1.0, 0.0])
 np.testing.assert_allclose(book["transaction_cost"], [0.0022, 0.001, 0.0])
 np.testing.assert_allclose(book["nav"], [1.1978, 1.2564922, 1.1936077])
