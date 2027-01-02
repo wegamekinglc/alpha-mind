@@ -110,6 +110,60 @@ weights, analysis = er_portfolio_analysis(
 
 This entry point does not require an Arrow factor table and is suitable when machine-learning predictions or external signals have already produced `er`.
 
+### Strict ranked selection
+
+Use `strict_eligibility=True` with `method="rank"` in either analysis
+function to enforce a trading mask. The default can fill a shortfall
+with securities that cannot trade. Pass one date at a time, with one
+final score per row. Align the score, trading mask and benchmark by row.
+
+| Input | Strict selection rule |
+| --- | --- |
+| Final score | Exclude nonfinite scores and missing entries in a NumPy masked array. `er_portfolio_analysis` keeps a masked score as an Arrow null in `er` and assigns it zero weight. |
+| `is_tradable` | Optional boolean vector. Supply one value per row. `False` excludes the security even if its score is valid. |
+| `benchmark` | Supply one finite weight per row, including excluded rows. Missing or masked weights raise `ValueError`. |
+
+`factor_analysis` checks the composite score after preprocessing and
+weighting. Set `use_rank` to a positive integer. Both functions select that many
+securities across the **entire cross-section**. Only finite, tradable
+scores qualify. Earlier rows win ties. Too few candidates raise
+`ValueError` before settlement. Strict selection also rejects other
+methods and any `groups` argument. Industry labels group settlement
+results. For separate quotas, use the
+[portfolio builders](portfolio-construction.md#strict-eligibility).
+
+```python
+import numpy as np
+
+from alphamind.api import er_portfolio_analysis
+
+scores = np.array([4.0, 3.0, 2.0, 1.0])
+options = dict(
+    industry=np.array(["Bank", "Bank", "Auto", "Auto"]),
+    benchmark=np.full(4, 0.2),
+    method="rank",
+    use_rank=2,
+    strict_eligibility=True,
+    detail_analysis=False,
+)
+tradable = np.array([True, False, True, True])
+target, detail = er_portfolio_analysis(scores, dx_return=None, is_tradable=tradable, **options)
+assert detail is None
+assert target["weight"].to_pylist() == [0.4, 0.0, 0.4, 0.0]
+unrestricted, _ = er_portfolio_analysis(scores, dx_return=None, **options)
+assert unrestricted["weight"].to_pylist() == [0.4, 0.4, 0.0, 0.0]
+```
+
+Each winner receives the full benchmark total divided by `use_rank`.
+The excluded bank still contributes 0.2 to the 0.8 budget. With all rows
+tradable, both banks win.
+
+Strict selection sums integer weights exactly before converting the total
+to a float and uses `math.fsum` for floating-point weights. Overflow or a
+nonfinite total raises `ValueError`. The budget reflects the **stored**
+weights. For example, `np.array([50000, 50000], dtype=np.float16)` stores
+two values of 49,984, giving a budget of 99,968.
+
 ## Database single-factor cross-sectional analysis
 
 `cross_section_analysis(ref_date, factor_name, universe, horizon, constraint_risk, engine)` automatically reads factor, risk, industry, and forward-return data. `cs_impl` also accepts these Arrow tables directly.

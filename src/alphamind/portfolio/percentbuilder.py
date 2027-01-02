@@ -5,15 +5,36 @@ Created on 2017-5-4
 @author: cheng.li
 """
 
+from numbers import Real
+
 import numpy as np
 from numpy import zeros, zeros_like
 
+from alphamind.portfolio._eligibility import check_strict_eligibility, select_eligible
 from alphamind.utilities import groupby, set_value
 
 
 def percent_build(
-    er: np.ndarray, percent: float, groups: np.ndarray = None, masks: np.ndarray = None
+    er: np.ndarray,
+    percent: float,
+    groups: np.ndarray = None,
+    masks: np.ndarray = None,
+    *,
+    strict_eligibility: bool = False,
 ) -> np.ndarray:
+    """Size each quota before filtering, optionally requiring enough eligible finite scores."""
+    check_strict_eligibility(strict_eligibility)
+    if strict_eligibility:
+        if (
+            not isinstance(percent, Real)
+            or isinstance(percent, (bool, np.timedelta64))
+            or not 0 <= percent <= 1
+        ):
+            raise ValueError("percent must be a finite proportion in [0, 1]")
+        # The cross-section size can exceed the range of a NumPy scalar.
+        proportion = percent.item() if isinstance(percent, np.generic) else percent
+        return select_eligible(er, groups, masks, lambda size: int(proportion * size))
+
     er = er.copy()
 
     if masks is not None:

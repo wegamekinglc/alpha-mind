@@ -1,4 +1,5 @@
 import datetime as dt
+from decimal import Decimal
 
 import numpy as np
 import pyarrow as pa
@@ -761,3 +762,378 @@ def test_drifted_large_string_dictionary_can_match_plain_utf8_returns():
     )
     assert report["positions"]["code"].type == codes.type
     np.testing.assert_allclose(report["performance"]["nav"], [0.999, 0.998999], rtol=0, atol=1e-12)
+
+
+def _at(d, h=9, m=30):
+    return dt.datetime(2026, 1, d, h, m, tzinfo=dt.timezone(dt.timedelta(hours=8)))
+
+
+def _assert_report_equal(actual, expected):
+    assert actual.keys() == expected.keys()
+    for name, table in actual.items():
+        assert table.schema == expected[name].schema
+        assert table.equals(expected[name]), name
+
+
+@pytest.mark.parametrize("entry", ["report", "replay"])
+def test_return_clock_boundary_and_fees(entry):
+    panel = pa.table(
+        dict(
+            trade_date=[day(5), day(6)] * 2,
+            code=["A", "A", "B", "B"],
+            decision_at=[_at(5), _at(6)] * 2,
+            label_end_date=[day(6), day(7)] * 2,
+            weight=[0.5] * 4,
+            prediction=[2.0, 2.0, 1.0, 1.0],
+            dx=np.log1p([0.1, 0.0, -0.1, 0.0]),
+        )
+    )
+    options = dict(transaction_cost_bps=10)
+    fn = api.portfolio_report
+    if entry == "replay":
+        fn = api.replay_predictions
+        options["top_n"] = 2
+        panel = panel.drop(["weight"])
+    untimed = panel.drop(["decision_at"])
+    _assert_report_equal(
+        fn(untimed, return_available_at_col=None, **options), fn(untimed, **options)
+    )
+    options["turnover_basis"] = "drifted"
+    old = fn(untimed, **options)
+    _assert_report_equal(fn(untimed, return_available_at_col=None, **options), old)
+    options["return_available_at_col"] = "label_available_at"
+    for when in [
+        _at(6),
+        _at(6) + dt.timedelta(microseconds=1),
+        _at(6, 7, 59),
+        None,
+        _at(6, 8, 0),
+        _at(6, 9, 29),
+    ]:
+        rows = panel.append_column(
+            "label_available_at", pa.array([_at(6, 9, 29), None, when, None])
+        )
+        if when is None or not _at(6, 8, 0) <= when < _at(6):
+            with pytest.raises(ValueError, match="2026-01-05.*B.*cutoff.*01:30") as error:
+                fn(rows, **options)
+            actual = "null" if when is None else str(when.astimezone(dt.timezone.utc))
+            assert actual in str(error.value).split("cutoff")[0]
+        else:
+            result = fn(rows.to_reader(max_chunksize=1), **options)
+            _assert_report_equal(result, old)
+            p = result["performance"]
+            np.testing.assert_allclose(p["turn_over"], [1.0, 0.1 / 0.999], rtol=0, atol=1e-12)
+            np.testing.assert_allclose(p["nav"], [0.999, 0.9989], rtol=0, atol=1e-12)
+
+
+def test_return_clock_split_paths_exits_and_schedule():
+    panel = _daily_panel(
+        ["A", "B"],
+        weight=[0.5, 1.0],
+        decision_at=[_at(5), _at(6)],
+        trial_id=["T"] * 2,
+        path_id=[0, 0],
+        dx=np.log1p([0.1, 0.0]),
+        published_at=[_at(6, 9, 29), None],
+    )
+    opts = dict(turnover_basis="drifted", return_available_at_col="published_at")
+    positions = panel.select(["code", "trade_date", "weight", "decision_at", "path_id", "trial_id"])
+    returns = panel.drop(["weight", "decision_at"]).take([1, 0])
+    for shared in (returns, returns.drop(["trial_id", "path_id"])):
+        report = api.portfolio_report(positions.to_reader(), shared.to_reader(), **opts)
+        np.testing.assert_allclose(report["performance"]["turn_over"], [0.5, 1 + 0.55 / 1.05])
+        assert report["performance"]["nav"][-1].as_py() == pytest.approx(1.05)
+    wrong = returns.set_column(returns.column_names.index("path_id"), "path_id", pa.array([1, 1]))
+    with pytest.raises(ValueError, match="path_id.*0.*1"):
+        api.portfolio_report(positions, wrong, **opts)
+    for ids in [[0, 1], [0, None], ["", ""], [np.nan, np.nan]]:
+        invalid = returns.set_column(
+            returns.column_names.index("path_id"), "path_id", pa.array(ids)
+        )
+        with pytest.raises(ValueError, match="path_id"):
+            api.portfolio_report(positions.drop(["path_id"]), invalid, **opts)
+    with pytest.raises(ValueError, match="trial_id"):
+        api.portfolio_report(
+            positions.append_column("trial_id", panel["trial_id"]), returns, **opts
+        )
+    late = returns.set_column(
+        returns.column_names.index("published_at"), "published_at", pa.array([None, _at(6)])
+    )
+    schedule = pa.table(dict(trade_date=[day(5), day(6)], period_end=[day(6), day(7)]))
+    for w in [0.5, -0.5]:
+        with pytest.raises(ValueError, match="path_id.*2026-01-05.*A"):
+            api.portfolio_report(
+                positions.set_column(2, "weight", pa.array([w, 0.0])),
+                late.drop(["label_end_date"]),
+                schedule=schedule,
+                **opts,
+            )
+
+
+@pytest.mark.parametrize("score", [-1.0, None, np.nan])
+def test_return_clock_uses_unselected_rows_across_folds_per_path(score):
+    rows = pa.table(
+        dict(
+            trade_date=[day(5), day(6), day(6)],
+            code=["A", "B", "C"],
+            decision_at=[_at(5), _at(6), _at(6, 9, 28)],
+            label_end_date=[day(6), day(7), day(7)],
+            prediction=[2.0, 1.0, score],
+            published_at=[_at(6, 9, 29), None, None],
+            fold_id=[0, 1, 1],
+            weight=[1.0, 1.0, 0.0],
+            dx=[0.1, 0.2, None],
+            path_id=[1] * 3,
+        )
+    )
+    other = rows.set_column(2, "decision_at", pa.array([_at(5), _at(6), _at(6, 9, 31)]))
+    other = other.set_column(9, "path_id", pa.array([0] * 3))
+    opts = dict(turnover_basis="drifted", return_available_at_col="published_at")
+    assert api.replay_predictions(other, top_n=1, **opts)["positions"]["code"].to_pylist() == [
+        "A",
+        "B",
+    ]
+    with pytest.raises(ValueError, match="path_id.*1.*2026-01-05.*A.*01:28"):
+        api.replay_predictions(pa.concat_tables([rows, other]), top_n=1, **opts)
+    with pytest.raises(ValueError, match="2026-01-05.*A.*01:28"):
+        api.portfolio_report(rows, **opts)
+
+
+def test_return_clock_decimal_codes_match_only_the_same_security():
+    lo, hi = Decimal(2**53), Decimal(2**53 + 1)
+    panel = _daily_panel(
+        [hi, lo],
+        decision_at=[_at(5), _at(6)],
+        published_at=[_at(6, 9, 29), None],
+        label_start=[day(6), day(7)],
+    )
+    opts = dict(turnover_basis="drifted", return_available_at_col="published_at")
+    holdings = panel.select(["trade_date", "code", "decision_at"]).append_column(
+        "weight", pa.array([1.0, 1.0])
+    )
+    wrong = panel.set_column(2, "code", pa.array([lo, lo]))
+    with pytest.raises(ValueError, match="Missing return.*code"):
+        api.portfolio_report(holdings, wrong, **opts)
+    for report in (
+        api.portfolio_report(holdings, panel.take([1, 0]).to_reader(), **opts),
+        api.replay_predictions(panel.take([1, 0]).to_reader(), top_n=1, **opts),
+    ):
+        assert report["performance"]["turn_over"].to_pylist() == [1.0, 2.0]
+        assert report["positions"]["code"].equals(panel["code"])
+
+
+def test_return_clock_decimal_codes_survive_ranking_and_risk_alignment():
+    lo, hi = Decimal(2**53), Decimal(2**53 + 1)
+    p, r, x = inputs()
+    codes = pa.array([lo, hi, lo, hi])
+    p = p.set_column(1, "code", codes).append_column(
+        "decision_at", pa.array([_at(5)] * 2 + [_at(6)] * 2)
+    )
+    r = r.set_column(1, "code", codes).append_column(
+        "published_at", pa.array([_at(6, 9, 29)] * 2 + [None] * 2)
+    )
+    x = x.set_column(1, "code", codes)
+    opts = dict(turnover_basis="drifted", return_available_at_col="published_at")
+    report = api.portfolio_report(
+        p, r.take([3, 0, 1, 2]), risk_table=x.take([2, 1, 0, 3]).to_reader(), **opts
+    )
+    assert report["security"]["code"].equals(p["code"])
+    np.testing.assert_allclose(report["exposures"]["BETA"], [1.5, 4.0])
+    pred = r.append_column("prediction", pa.repeat(1.0, 4)).append_column(
+        "decision_at", p["decision_at"]
+    )
+    selected = api.replay_predictions(pred.take([1, 3, 2, 0]), top_n=1, **opts)
+    assert selected["positions"]["code"].to_pylist() == [lo, lo]
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [pa.binary(), pa.large_binary(), pa.large_string(), pa.dictionary(pa.int32(), pa.binary())],
+)
+def test_return_clock_normalizes_text_identifiers_before_path_checks(dtype):
+    panel = _daily_panel(
+        ["A", "B"], decision_at=[_at(5), _at(6)], published_at=[_at(6, 9, 29), None]
+    )
+    opts = dict(turnover_basis="drifted", return_available_at_col="published_at")
+    valid = panel.append_column("trial_id", pa.array(["T", "T"], type=dtype))
+    expected = api.replay_predictions(valid, top_n=1, turnover_basis="drifted")
+    _assert_report_equal(api.replay_predictions(valid, top_n=1, **opts), expected)
+    holdings = valid.append_column("weight", pa.repeat(1.0, 2))
+    shared = panel.append_column("trial_id", pa.repeat("T", 2))
+    api.portfolio_report(holdings, shared, **opts)
+    invalid = panel.append_column("path_id", pa.array(["", ""], type=dtype))
+    with pytest.raises(ValueError, match="path_id"):
+        api.portfolio_report(holdings, invalid, **opts)
+    with pytest.raises(ValueError, match="path_id"):
+        api.replay_predictions(invalid, top_n=1, **opts)
+
+
+def test_return_clock_dictionary_decimal_codes_preserve_values_and_types():
+    lo, hi = Decimal(2**53), Decimal(2**53 + 1)
+    panel = _daily_panel(
+        pa.array([hi, lo]).dictionary_encode(),
+        decision_at=[_at(5), _at(6)],
+        published_at=[_at(6, 9, 29), None],
+    )
+    opts = dict(turnover_basis="drifted", return_available_at_col="published_at")
+    book = api.replay_predictions(panel, top_n=1, **opts)
+    assert book["positions"]["code"].type == panel["code"].type
+    assert book["positions"]["code"].to_pylist() == [hi, lo]
+    assert book["performance"]["turn_over"].to_pylist() == [1.0, 2.0]
+
+
+@pytest.mark.skipif(not hasattr(pa, "decimal64"), reason="Requires Arrow decimal64")
+def test_return_clock_narrow_decimal_keys_are_exact():
+    dtype = pa.decimal64(17)
+    codes = pa.array([2**53 + 1, 2**53], type=dtype)
+    panel = _daily_panel(
+        codes,
+        decision_at=[_at(5), _at(6)],
+        published_at=[_at(6, 9, 29), None],
+        path_id=pa.array([2**53 + 1] * 2, type=dtype),
+    )
+    report = api.replay_predictions(
+        panel, top_n=1, turnover_basis="drifted", return_available_at_col="published_at"
+    )
+    assert report["positions"]["code"].equals(panel["code"])
+    assert report["positions"]["path_id"].equals(panel["path_id"])
+    assert report["performance"]["turn_over"].to_pylist() == [1.0, 2.0]
+
+
+def test_return_clock_decimal_paths_are_exact_before_normalization():
+    lo, hi = Decimal(2**53), Decimal(2**53 + 1)
+    panel = _daily_panel(
+        ["A", "B"],
+        weight=[1.0, 1.0],
+        decision_at=[_at(5), _at(6)],
+        published_at=[_at(6, 9, 29), None],
+    )
+    a = panel.append_column("path_id", pa.array([lo, lo]))
+    b = panel.append_column("path_id", pa.array([hi, hi]))
+    opts = dict(turnover_basis="drifted", return_available_at_col="published_at")
+    with pytest.raises(ValueError, match=f"path_id.*{lo}.*{hi}"):
+        api.portfolio_report(a, b, **opts)
+    with pytest.raises(ValueError, match="path_id"):
+        api.portfolio_report(panel.append_column("path_id", pa.array([lo, hi])), **opts)
+    both = api.replay_predictions(pa.concat_tables([b, a]).to_reader(), top_n=1, **opts)
+    for table in both.values():
+        assert table["path_id"].type == a["path_id"].type
+        assert table["path_id"].to_pylist() == [lo, lo, hi, hi]
+
+
+@pytest.mark.parametrize("name", ["release_date", "published_at"])
+def test_return_clock_only_casts_held_nonterminal_values(name):
+    panel = pa.table(
+        dict(
+            trade_date=[day(5), day(5), day(6)],
+            code=["A", "C", "B"],
+            decision_at=[_at(5), _at(5), _at(6)],
+            label_end_date=[day(6), day(6), day(7)],
+            prediction=[2.0, 1.0, 2.0],
+            weight=[1.0, 0.0, 1.0],
+            dx=[0.0, None, 0.0],
+        )
+    )
+    ns = pa.timestamp("ns", "UTC")
+    t = pa.scalar(_at(6, 9, 29), type=ns).value
+    for fn, args in [(api.portfolio_report, {}), (api.replay_predictions, dict(top_n=1))]:
+        opts = dict(turnover_basis="drifted", **args)
+        expected = fn(panel, **opts)
+        opts["return_available_at_col"] = name
+        valid = panel.append_column(name, pa.array([t, t + 1, None], type=ns))
+        _assert_report_equal(fn(valid.take([2, 1, 0]).to_reader(max_chunksize=1), **opts), expected)
+        for times in [
+            pa.array([t + 1, t, None], type=ns),
+            pa.array([2**62, None, None], type=pa.timestamp("s", "UTC")),
+            pa.array([2**62, None, None], type=pa.timestamp("us", "UTC")),
+        ]:
+            with pytest.raises(ValueError, match="2026-01-05.*A.*cutoff"):
+                fn(panel.append_column(name, times), **opts)
+
+
+@pytest.mark.parametrize("entry", ["report", "replay"])
+def test_return_clock_validates_options_raw_types_and_all_decisions(entry):
+    rows = _daily_panel(
+        ["A", "B"],
+        weight=[1.0, 1.0],
+        decision_at=[_at(5), _at(6)],
+        release_date=[_at(6, 9, 29), None],
+    )
+    fn, args = (
+        (api.portfolio_report, {}) if entry == "report" else (api.replay_predictions, dict(top_n=1))
+    )
+    for basis, col in [("snapshot", "release_date"), ("drifted", "  "), ("drifted", 1)]:
+        with pytest.raises(ValueError, match="return_available_at_col"):
+            fn(rows, turnover_basis=basis, return_available_at_col=col, **args)
+    opts = dict(turnover_basis="drifted", return_available_at_col="release_date", **args)
+    for name in ["decision_at", "release_date"]:
+        for invalid in [
+            rows.drop([name]),
+            rows.append_column(name, rows[name]),
+            rows.drop([name]).append_column(name, rows["trade_date"]),
+            rows.drop([name]).append_column(name, rows[name].cast(pa.timestamp("us"))),
+        ]:
+            with pytest.raises(ValueError, match=name):
+                fn(invalid, **opts)
+    for times in [
+        pa.array([None, _at(6)]),
+        pa.array([_at(5), _at(6, 7)]),
+        pa.array([_at(5), None]),
+        pa.array([1, 2], type=pa.timestamp("ns", "UTC")),
+    ]:
+        with pytest.raises(ValueError, match="decision_at"):
+            fn(rows.drop(["decision_at"]).append_column("decision_at", times), **opts)
+
+
+def test_return_clock_defaults_cash_and_regression_universe():
+    positions, returns, risks = inputs()
+    positions = positions.set_column(1, "code", pa.array([-0.0, 1.0, 1.0, 2.0], pa.float32()))
+    returns = returns.set_column(1, "code", pa.array([0.0, 1.0, 1.0, 2.0]))
+    risks = risks.set_column(1, "code", returns["code"])
+    options = dict(turnover_basis="drifted", risk_table=risks)
+    expected = api.portfolio_report(positions, returns, **options)
+    _assert_report_equal(
+        api.portfolio_report(positions, returns, return_available_at_col=None, **options), expected
+    )
+    positions = positions.append_column("decision_at", pa.array([_at(5)] * 2 + [_at(6)] * 2))
+    positions = positions.append_column("trial_id", pa.array(["T"] * 4).dictionary_encode())
+    returns = returns.append_column("trial_id", pa.array(["T"] * 4))
+    returns = returns.append_column("published_at", pa.array([_at(6, 9, 29)] * 2 + [None] * 2))
+    options.update(return_available_at_col="published_at")
+    _assert_report_equal(
+        api.portfolio_report(positions, returns.take([2, 0, 3, 1]), **options), expected
+    )
+    cash = positions.set_column(2, "weight", pa.repeat(0.0, 4))
+    empty = returns.set_column(2, "dx", pa.nulls(4))
+    empty = empty.set_column(5, "published_at", pa.nulls(4, type=returns["published_at"].type))
+    with pytest.raises(ValueError, match="regression universe"):
+        api.portfolio_report(cash, empty, **options)
+    options.pop("risk_table")
+    result = api.portfolio_report(cash, empty, **options)
+    assert result["positions"]["dx"].type == pa.null()
+    assert result["performance"]["nav"].to_pylist() == [1.0, 1.0]
+    _assert_report_equal(
+        result,
+        api.portfolio_report(cash, empty, turnover_basis="drifted", return_available_at_col=None),
+    )
+
+
+def test_return_clock_replay_preserves_decoded_keys_and_default_tables():
+    panel = _daily_panel(
+        pa.array([-0.0, 0.0], type=pa.float32()).dictionary_encode(),
+        trade_date=pa.array([day(5), day(6)]).cast(pa.timestamp("s")),
+        path_id=pa.array([-0.0, 0.0]).dictionary_encode(),
+        trial_id=pa.array(["T", "T"]).dictionary_encode(),
+    )
+    shuffled = panel.take([1, 0])
+    opts = dict(top_n=1, turnover_basis="drifted")
+    original = api.replay_predictions(shuffled, **opts)
+    _assert_report_equal(
+        api.replay_predictions(shuffled.to_reader(), return_available_at_col=None, **opts), original
+    )
+    timed = shuffled.append_column("decision_at", pa.array([_at(6), _at(5)]))
+    timed = timed.append_column("published_at", pa.array([None, _at(6, 9, 29)]))
+    checked = api.replay_predictions(
+        timed.to_reader(), return_available_at_col="published_at", **opts
+    )
+    _assert_report_equal(checked, original)

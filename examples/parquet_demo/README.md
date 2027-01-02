@@ -58,10 +58,18 @@ This smaller study writes its own panel, development and holdout trials,
 portfolio ledgers and diagnostics. In `development/cpcv/`, compare
 `performance.parquet` (successive targets) with `drifted.parquet`
 (holdings after returns and fees) by `trial_id`, `path_id` and `trade_date`.
-Both use the same top 12 securities and 10 bp rate. See
-[Portfolio accounting](../../docs/research-validation.md#portfolio-accounting)
-for the assumptions and [the study guide](../../docs/research-validation.md#reproduce-the-offline-study)
-for the output layout.
+Both use the same top 12 securities and 10 bp rate. The
+[study guide](../../docs/research-validation.md#reproduce-the-offline-study)
+describes the other outputs.
+
+The CPCV trial sets explicit synthetic times in `predictions.parquet`.
+Features arrive at the close (07:00 UTC) and decisions follow at 07:01.
+The target is the forward log return `dx` itself, so both become available
+at 07:00 UTC on the next trading day. The drifted replay sets
+`return_available_at_col="label_available_at"` to [check that release](../../docs/research-validation.md#check-return-publication-times)
+before the next decision on each path. Close-to-close returns measure
+performance here. The study does not simulate fills at those prices.
+Walk-forward trials retain their date-only cutoffs.
 
 ## The 20 functional artifacts
 
@@ -250,6 +258,7 @@ The two decisions have turnover 1 and 2. At 10 basis points per unit of
 turnover, the portfolio retains `0.999 * 0.998 = 0.997002` of its initial NAV.
 
 ```python
+from datetime import datetime, timezone
 from math import exp
 
 import pyarrow as pa
@@ -277,11 +286,16 @@ assert net["turn_over"].to_pylist() == [1.0, 2.0]
 assert net["transaction_cost"].to_pylist() == [0.001, 0.002]
 assert abs(exp(sum(net["return"].to_pylist())) - 0.997002) < 1e-12
 
+decision = datetime(2026, 12, 7, 7, 1, tzinfo=timezone.utc)
+release = datetime(2026, 12, 8, 7, 0, tzinfo=timezone.utc)
+timed = positions.append_column("decision_at", pa.array([decision, decision.replace(day=8)]))
+returns = panel.append_column("published_at", pa.array([release, None, None, None]))
 drifted = portfolio_report(
-    positions,
-    panel,
+    timed,
+    returns,
     schedule=net.select(["trade_date", "period_end"]),
     turnover_basis="drifted",
+    return_available_at_col="published_at",
     transaction_cost_bps=10,
 )["performance"]
 assert abs(drifted["turn_over"][1].as_py() - (1 + 1 / 0.999)) < 1e-12
@@ -292,7 +306,10 @@ write_parquet(schedule, "rank-costs/schedule.parquet")
 ```
 
 The [drifted report](../../docs/research-validation.md#turnover-after-market-moves)
-uses only the typed dates from `net`. It recomputes fees from the trades.
+uses only the typed dates from `net`. Both names share one decision time
+per date. A's return arrives one minute before the switch to B. It must
+pass the check even though the strategy sells A. Unselected rows and
+the final date need no release value. The report recomputes fees from the trades.
 The first fee leaves NAV at 0.999 while A is still worth 1. Selling A
 and investing 0.999 in B gives turnover `1 / 0.999 + 1` even at flat prices.
 

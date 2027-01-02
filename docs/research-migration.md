@@ -40,6 +40,19 @@ parameter selection.
   Replaying each fold from cash inflates turnover. Pass all folds of a path
   together to `replay_predictions`. Use only forward runs for `meta_labels`.
 
+## Enforce a trading mask
+
+Existing rank calls keep `strict_eligibility=False`. To exclude suspended
+securities, mark them `False` in the trading mask and enable
+`strict_eligibility=True`. Check that enough finite, tradable scores
+remain to fill each quota.
+[Rank and percentage builders](portfolio-construction.md#strict-eligibility)
+apply `masks` to whole rows and exclude missing scores per signal.
+[Ranked analysis](factor-analysis.md#strict-ranked-selection) uses
+`is_tradable` across the date and divides the full benchmark budget
+among the winners. Keep benchmark weights even for excluded securities.
+Missing benchmark weights and unfillable quotas raise `ValueError`.
+
 ## Reconcile realized returns
 
 A security's `dx` is a log return. Convert to simple returns before weighting.
@@ -89,10 +102,19 @@ on the weights and security returns. Use contiguous periods without
 `period_start` and pass the fee rate once. Existing net portfolio returns
 alone cannot recover the trades.
 
+Older files need no new columns. To [check publication times](research-validation.md#check-return-publication-times)
+with drifted turnover, retain `decision_at` for the full cross-section
+and name the timezone-aware release column with `return_available_at_col`.
+Use `label_available_at` only if it records when `dx` became available.
+Window end dates alone cannot establish that a return arrived before the
+next decision.
+
 For [intraday period comparisons](strategy-backtesting.md#intraday-period-reports),
 keep the original bar performance, request `return_fills=True` and supply
-an explicit session mapping. A bar report alone lacks the fill amounts
-needed to account for opening gaps.
+an explicit session mapping. To [verify opening NAV](strategy-backtesting.md#verify-opening-nav),
+also retain `performance["leverage"]` and pass the input `bars` and the
+replay's second result as `closing_positions`. Omitting both keeps the
+original three-table checks.
 
 A delayed execution update carries the leverage of the realized trade.
 Custom executors should consume `data_dict["return"]` as a simple return

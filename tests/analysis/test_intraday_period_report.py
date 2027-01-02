@@ -285,3 +285,267 @@ def test_bar_reconciliation_uses_only_absolute_tolerance(replay, field):
     values[1] += 1.5e-12
     with pytest.raises(ValueError, match=field):
         api.intraday_period_report(replace(performance, field, values), fills, periods)
+
+
+def _opening_example(
+    opens=(100.0, 100.0, 125.0), closes=(100.0, 110.0, 125.0), weights=(1.0, 0.0), bps=10
+):
+    times = [
+        dt.datetime(2026, 1, 6, 1, i, tzinfo=dt.timezone.utc) for i in range(31, 31 + len(opens))
+    ]
+    bars = pa.table(dict(timestamp=times, code=["A"] * len(times), open=opens, close=closes))
+    targets = pa.table(
+        dict(timestamp=times[: len(weights)], code=["A"] * len(weights), weight=weights)
+    )
+    perf, positions, fills = api.run_intraday_backtest(
+        bars, targets, transaction_cost_bps=bps, return_fills=True
+    )
+    periods = pa.table(
+        dict(timestamp=times, trade_date=[DAYS[0]] * len(times), period_end=[DAYS[1]] * len(times))
+    )
+    return perf, fills, periods, bars, positions
+
+
+def test_opening_check_reconciles_scaled_fills_and_preserves_defaults():
+    perf, fills, periods, bars, pos = _opening_example()
+    report = api.intraday_period_report
+    original = report(perf, fills, periods)
+    assert original.schema == SCHEMA
+    np.testing.assert_allclose(
+        [original[k][0].as_py() for k in ("turn_over", "transaction_cost", "nav")],
+        [2.25, 0.00225, 1.24775],
+        rtol=0,
+        atol=1e-12,
+    )
+    for trades in [
+        fills,
+        fills.select(FILL_FIELDS),
+        fills.drop(["quantity_delta"]),
+        fills.drop(["fill_price"]),
+    ]:
+        assert report(perf, trades, periods, bars=None, closing_positions=None).equals(original)
+        checked = report(
+            perf.to_reader(),
+            trades.take([1, 0]).to_reader(),
+            periods.to_batches()[0],
+            bars=bars.take([2, 0, 1]).to_reader(max_chunksize=1),
+            closing_positions=pos.to_reader(),
+        )
+        assert checked.equals(original)
+    minimal = report(
+        perf.select(BAR_FIELDS),
+        fills.select(FILL_FIELDS),
+        periods,
+        bars=None,
+        closing_positions=None,
+    )
+    assert minimal.equals(original)
+    scaled = fills
+    for field in ("quantity_delta", "notional_delta", "fee", "open_nav"):
+        scaled = replace(scaled, field, fills[field].to_numpy() * [1.0, 2.0])
+    assert report(perf, scaled, periods)["turn_over"][0].as_py() == 3.5
+    for trades in (scaled, scaled.select(FILL_FIELDS)):
+        with pytest.raises(ValueError, match="open_nav.*01:33.*2.498.*1.249"):
+            report(perf, trades, periods, bars=bars, closing_positions=pos)
+
+
+def test_opening_check_requires_each_execution_quote_and_exact_price():
+    perf, fills, periods, bars, pos = _opening_example()
+    opts = dict(bars=bars, closing_positions=pos)
+    report = api.intraday_period_report
+    wrong = replace(replace(fills, "fill_price", [100.0, 250.0]), "quantity_delta", [0.01, -0.005])
+    assert report(perf, wrong, periods).equals(report(perf, fills, periods))
+    for trades in (wrong, wrong.drop(["quantity_delta"])):
+        with pytest.raises(ValueError, match="fill_price.*01:33.*A.*250.*125"):
+            report(perf, trades, periods, **opts)
+    for price in [np.nextafter(125.0, np.inf), 0.0, np.inf, None]:
+        trades = replace(fills.drop(["quantity_delta"]), "fill_price", [100.0, price])
+        with pytest.raises(ValueError, match="fill_price"):
+            report(perf, trades, periods, **opts)
+    with pytest.raises(ValueError, match="fill_price"):
+        report(perf, fills.append_column("fill_price", fills["fill_price"]), periods, **opts)
+    with pytest.raises(ValueError, match="01:32.*X"):
+        report(perf, replace(fills.select(FILL_FIELDS), "code", ["X", "A"]), periods, **opts)
+    with pytest.raises(ValueError, match="notional_delta"):
+        report(perf, replace(fills, "quantity_delta", [0.01, -0.02]), periods, **opts)
+
+
+def test_opening_check_exact_position_presence_before_leverage_tolerance():
+    perf, fills, periods, bars, pos = _opening_example([1.0] * 3, [1.0] * 3, [5e-13, 0.0], 0)
+    report = api.intraday_period_report
+    assert report(perf, fills, periods, bars=bars, closing_positions=pos).equals(
+        report(perf, fills, periods)
+    )
+    for p, holdings in [
+        (perf, pos.slice(0, 0)),
+        (perf, replace(pos, "weight", [0.0])),
+        (replace(perf, "leverage", [0.0, 0.0, 0.0]), pos),
+        (replace(perf, "leverage", [0.0, -5e-13, 0.0]), pos),
+        (replace(perf, "leverage", [0.0, 1.0, 0.0]), pos),
+        (replace(perf, "leverage", [0.0, 5e-13, 5e-13]), pos),
+    ]:
+        with pytest.raises(ValueError, match="leverage"):
+            report(p, fills, periods, bars=bars, closing_positions=holdings)
+
+
+def test_opening_check_sparse_cash_then_overnight_short():
+    times = pa.array(
+        [
+            dt.datetime(2026, 1, d, 1, m, tzinfo=dt.timezone.utc)
+            for d, m in [(6, 31), (6, 32), (6, 33), (6, 34), (7, 31), (7, 32)]
+        ],
+        type=NS,
+    )
+    bars = pa.table(
+        dict(
+            timestamp=times,
+            code=["A", "A", "A", "C", "B", "B"],
+            open=[100, 100, 125, 1, 100, 110],
+            close=[100, 110, 125, 1, 100, 110],
+        )
+    )
+    targets = pa.table(
+        dict(
+            timestamp=times.take([0, 1, 3, 4]),
+            code=["A", "A", "B", "B"],
+            weight=[1.0, 0.0, -0.5, 0.0],
+        )
+    )
+    perf, pos, fills = api.run_intraday_backtest(
+        bars, targets, return_fills=True, transaction_cost_bps=10
+    )
+    periods = pa.table(
+        dict(
+            timestamp=times,
+            trade_date=[DAYS[0]] * 4 + [DAYS[1]] * 2,
+            period_end=[DAYS[1]] * 4 + [DAYS[2]] * 2,
+        )
+    )
+    np.testing.assert_allclose(
+        fills["open_nav"], [1.0, 1.249, 1.24775, 1.184738625], atol=1e-12, rtol=0
+    )
+    report = api.intraday_period_report
+    original = report(perf, fills, periods)
+    bars = replace(bars, "code", bars["code"].dictionary_encode())
+    assert report(perf, fills, periods, bars=bars, closing_positions=pos.take([1, 0])).equals(
+        original
+    )
+    # Explicit zeros are cash too, and need no quote for the absent code.
+    zero = pa.table(dict(timestamp=times.slice(3, 1), code=["A"], weight=[0.0]))
+    assert report(
+        perf, fills, periods, bars=bars, closing_positions=pa.concat_tables([pos, zero])
+    ).equals(original)
+
+
+@pytest.mark.parametrize("weights", [[1.0], [1.0, 0.0]])
+def test_opening_check_requires_immediate_next_quote_even_without_trades(weights):
+    perf, fills, periods, bars, pos = _opening_example([1.0] * 4, [1.0] * 4, weights)
+    report = api.intraday_period_report
+    report(perf, fills, periods, bars=bars, closing_positions=pos)
+    with pytest.raises(ValueError, match="01:33.*A"):
+        report(
+            perf,
+            fills,
+            periods,
+            bars=replace(bars, "code", ["A", "A", "B", "A"]),
+            closing_positions=pos,
+        )
+    if len(weights) == 1:
+        with pytest.raises(ValueError, match="01:34.*A"):
+            report(
+                perf,
+                fills,
+                periods,
+                bars=replace(bars, "code", ["A", "A", "A", "B"]),
+                closing_positions=pos,
+            )
+
+
+@pytest.mark.parametrize(
+    "opens,closes,weights,expected",
+    [
+        ([1.0, 1.0, 1.0], [1.0, 1e8, 1e8], [1.0, 0.5], 1.0),
+        ([1.0, 1.0, 1e308], [1.0, 0.5, 1.0], [1.0, 0.5], 1e308),
+        ([1.0, 1.0, 1e-30], [1.0, 1e300, 1e300], [1.0, 0.5], 1e-30),
+        ([1.0, 1.0, np.finfo(float).max], [1.0, 1.5, 1.0], [1.0, 0.5], np.finfo(float).max),
+        ([1.0, 1.0, 5e-324], [1.0, 1e308, 5e307], [1.0, 2.0], 5e-324),
+        ([1.0, 1.0, 1e160], [1.0, 1e-160, 1e160], [0.5, 0.0], 5e159),
+        ([1.0, 1e-308, 0.1], [1.0, 1e-310, 0.1], [0.75, 0.0], 7.5e306),
+    ],
+)
+def test_opening_check_stable_valuation(opens, closes, weights, expected):
+    perf, fills, periods, bars, pos = _opening_example(opens, closes, weights, 0)
+    assert fills["open_nav"][-1].as_py() == pytest.approx(expected, rel=1e-9, abs=0.0)
+    with np.errstate(over="raise", invalid="raise"):
+        result = api.intraday_period_report(perf, fills, periods, bars=bars, closing_positions=pos)
+    assert result.equals(api.intraday_period_report(perf, fills, periods))
+
+
+@pytest.mark.parametrize(
+    "weights,rebalance,previous_close,last_close",
+    [
+        # The two growth contributions of 1e308 overflow together before scaling.
+        ([0.5, 0.5], [0.25, 0.25], 0.5, 1.0),
+        # Both signs of the price ratio overflow, but each holding is representable.
+        ([-1.0, 1.0, 1.0], [-1.0, 1.0, 0.5], 0.5, 1.0),
+        # The short offsets a long, even though NAV plus the short proceeds overflows.
+        ([-1.0, 1.0, 1.0], [-1.0, 1.0, 0.5], 1e308, 1e308),
+    ],
+)
+def test_opening_check_sums_extreme_positions(weights, rebalance, previous_close, last_close):
+    times = pa.array([1, 2, 3], type=NS)
+    n = len(weights)
+    bars = pa.table(
+        dict(
+            timestamp=times.take(np.repeat(np.arange(3), n)),
+            code=[str(i) for i in range(n)] * 3,
+            open=[1.0] * (2 * n) + [1e308] * n,
+            close=np.repeat([1.0, previous_close, last_close], n),
+        )
+    )
+    targets = bars.select(["timestamp", "code"]).slice(0, 2 * n)
+    targets = targets.append_column("weight", pa.array(weights + rebalance))
+    perf, pos, fills = api.run_intraday_backtest(bars, targets, return_fills=True)
+    assert perf["nav"][1].as_py() == previous_close
+    assert fills["open_nav"][-1].as_py() == 1e308
+    periods = pa.table(dict(timestamp=times, trade_date=[DAYS[0]] * 3, period_end=[DAYS[1]] * 3))
+    report = api.intraday_period_report
+    assert report(perf, fills, periods, bars=bars, closing_positions=pos).equals(
+        report(perf, fills, periods)
+    )
+
+
+def test_opening_check_rejects_out_of_range_final_value():
+    perf, fills, periods, bars, pos = _opening_example([1.0] * 3, [1.0] * 3, [1.0, 0.5], 0)
+    bars = replace(bars, "close", [1.0, 1e-308, 1.0])
+    bars = replace(bars, "open", [1.0, 1.0, 1e308])
+    with np.errstate(over="raise", invalid="raise"), pytest.raises(ValueError, match="open_nav"):
+        api.intraday_period_report(perf, fills, periods, bars=bars, closing_positions=pos)
+
+
+def test_opening_check_validates_pairs_keys_grid_and_typed_empty_panels():
+    perf, fills, periods, bars, pos = _opening_example()
+    report = api.intraday_period_report
+    for quotes, holdings in [
+        (None, pos),
+        (bars, None),
+        (bars.slice(1), pos),
+        (bars.take([0, 1, 2, 1]), pos),
+        (bars, pos.take([0, 0])),
+        (bars, replace(pos, "timestamp", pa.array([1], type=NS))),
+        (replace(bars, "open", [1, 2, 0]), pos),
+        (bars, replace(pos, "weight", [np.nan])),
+        (replace(bars, "timestamp", bars["timestamp"].cast(pa.timestamp("us"))), pos),
+    ]:
+        with pytest.raises(ValueError):
+            report(perf, fills, periods, bars=quotes, closing_positions=holdings)
+    with pytest.raises(ValueError, match="leverage"):
+        report(perf.select(BAR_FIELDS), fills, periods, bars=bars, closing_positions=pos)
+    with pytest.raises(TypeError, match="Arrow"):
+        report(perf, fills, periods, bars=[], closing_positions=pos)
+    empty = report(
+        *(t.slice(0, 0) for t in (perf, fills, periods)),
+        bars=bars.slice(0, 0),
+        closing_positions=pos.slice(0, 0),
+    )
+    assert empty.equals(SCHEMA.empty_table())

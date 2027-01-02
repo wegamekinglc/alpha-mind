@@ -1,12 +1,13 @@
 """Decision-dated, cost-aware accounting for completed non-overlapping periods."""
 
 import math
-from typing import Literal, Optional
+from typing import Literal, NamedTuple, Optional
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from alphamind.analysis._opening_nav import check_opening_nav
 from alphamind.analysis.calculators import _normalize_float_key, calculate_turn_over
 from alphamind.analysis.perfanalysis import aggregate_attribution
 from alphamind.analysis.riskanalysis import risk_analysis
@@ -25,6 +26,7 @@ from alphamind.data.point_in_time import _market_days
 from alphamind.model.validation import _count, _time
 
 _KEYS = ["trade_date", "code"]
+_PATH_KEYS = ("trial_id", "path_id")
 _DATE = pa.timestamp("us", tz="UTC")
 _TurnoverBasis = Literal["snapshot", "drifted"]
 _PERIOD_SCHEMA = pa.schema(
@@ -212,7 +214,7 @@ def _bar_amounts(bars, fills):
     fees = column_values(fills, "fee")
     if np.any(amounts == 0) or np.any(fees < 0):
         raise ValueError("Fills require nonzero notional_delta and nonnegative fee")
-    if "fill_price" in fills.column_names:
+    if "quantity_delta" in fills.column_names:
         prices = column_values(fills, "fill_price")
         if np.any(prices <= 0) or not np.allclose(
             prices * column_values(fills, "quantity_delta"), amounts, rtol=1e-9, atol=1e-12
@@ -258,15 +260,22 @@ def _bar_amounts(bars, fills):
 
 
 def intraday_period_report(
-    performance: TableInput, fills: TableInput, periods: TableInput
+    performance: TableInput,
+    fills: TableInput,
+    periods: TableInput,
+    *,
+    bars: Optional[TableInput] = None,
+    closing_positions: Optional[TableInput] = None,
 ) -> pa.Table:
     """Aggregate one complete intraday replay using an explicit execution-bar calendar.
 
     Map every timestamp to a trade_date and period_end. Net returns already include fees.
     Sum absolute trade amounts and fees relative to each period's starting NAV. The first
-    execution opens with one unit of cash. Subsequent fills supply the opening valuation,
-    which can gap from the previous close and cannot be verified independently here.
+    execution opens with one unit of cash. Supply bars and closing_positions together
+    to verify execution prices, closing leverage and opening valuations across gaps.
     """
+    if (bars is None) != (closing_positions is None):
+        raise ValueError("Supply bars and closing_positions together")
     performance, fills, periods = map(_as_table, (performance, fills, periods))
     bar_fields = ["timestamp", "return", "nav", "turn_over", "transaction_cost"]
     fill_fields = ["timestamp", "code", "notional_delta", "open_nav", "fee"]
@@ -275,20 +284,29 @@ def intraday_period_report(
         fill_fields.append("signal_timestamp")
     if {"fill_price", "quantity_delta"}.issubset(fills.column_names):
         fill_fields.extend(["fill_price", "quantity_delta"])
-    bars = _report_panel(performance, "performance", bar_fields)
+    elif bars is not None and "fill_price" in fills.column_names:
+        fill_fields.append("fill_price")
+    if bars is not None:
+        bar_fields.append("leverage")
+    performance = _report_panel(performance, "performance", bar_fields)
     fills = _report_panel(fills, "fills", fill_fields)
     periods = _report_panel(periods, "periods", ["timestamp", "trade_date", "period_end"])
-    if pc.any(pc.less_equal(bars["return"], -1.0)).as_py():
+    if pc.any(pc.less_equal(performance["return"], -1.0)).as_py():
         raise ValueError("Each bar return must be greater than -1")
     for name in ("turn_over", "transaction_cost"):
-        if pc.any(pc.less(bars[name], 0.0)).as_py():
+        if pc.any(pc.less(performance[name], 0.0)).as_py():
             raise ValueError(f"Bar {name} must be nonnegative")
-    bars = return_report(bars, source="intraday")
+    performance = return_report(performance, source="intraday")
     periods = periods.sort_by("timestamp")
-    if not bars["timestamp"].equals(periods["timestamp"]):
+    if not performance["timestamp"].equals(periods["timestamp"]):
         raise ValueError("Periods must match every performance timestamp exactly once")
-    traded, charged = _bar_amounts(bars, fills)
-    if not len(bars):
+    if bars is not None:
+        positions = _report_panel(
+            _as_table(closing_positions), "closing_positions", ["timestamp", "code", "weight"]
+        )
+        check_opening_nav(performance, fills, bars, positions)
+    traded, charged = _bar_amounts(performance, fills)
+    if not len(performance):
         return _PERIOD_SCHEMA.empty_table()
 
     # A change to either date starts a new window. Repeated or reversed trade dates
@@ -299,7 +317,7 @@ def intraday_period_report(
     starts = np.flatnonzero(np.r_[True, changes])
     windows = periods.select(["trade_date", "period_end"]).take(starts)
     windows = _schedule(windows, windows["trade_date"])
-    nav = column_values(bars, "nav")[np.r_[starts[1:], len(bars)] - 1]
+    nav = column_values(performance, "nav")[np.r_[starts[1:], len(performance)] - 1]
     opening = np.r_[1.0, nav[:-1]]
     growth = nav / opening
     return pa.Table.from_arrays(
@@ -316,26 +334,36 @@ def intraday_period_report(
     )
 
 
-def _portfolio_panel(table, source, drifted, fields=(), ids=()):
+def _portfolio_key(original, name, source, drifted, *, clocked):
+    column = _normalize_float_key(original)
+    if not drifted and column is original:
+        return column
+    if pa.types.is_dictionary(column.type):
+        column = column.cast(column.type.value_type)
+    if clocked and pa.types.is_decimal(column.type) and column.type.bit_width < 128:
+        # Arrow's sort and dictionary encoding kernels require at least decimal128.
+        column = column.cast(pa.decimal128(column.type.precision, column.type.scale))
+    if pa.types.is_large_string(column.type) or (
+        clocked and (pa.types.is_binary(column.type) or pa.types.is_large_binary(column.type))
+    ):
+        # Match the UTF-8 type used by as_arrow for plain strings.
+        column = column.cast(pa.string())
+    if column.null_count:
+        raise ValueError(f"{source} has a null key in {name}")
+    if drifted and pa.types.is_floating(column.type) and pc.any(pc.is_nan(column)).as_py():
+        raise ValueError(f"{source} has a NaN key in {name}")
+    if pa.types.is_string(column.type) and pc.any(pc.equal(column, "")).as_py():
+        raise ValueError(f"{source} has an empty key in {name}")
+    return column
+
+
+def _portfolio_panel(table, source, drifted, fields=(), ids=(), *, clocked):
     """Validate and align keys by value without changing the source table."""
     if drifted:
         _require_columns(table, [*ids, *_KEYS, *fields], source)
     for name in (*ids, "code"):
         original = table[name]
-        column = _normalize_float_key(original)
-        if not drifted and column is original:
-            continue
-        if pa.types.is_dictionary(column.type):
-            column = column.cast(column.type.value_type)
-        if pa.types.is_large_string(column.type):
-            # Match the UTF-8 type used by as_arrow for plain strings.
-            column = column.cast(pa.string())
-        if column.null_count:
-            raise ValueError(f"{source} has a null key in {name}")
-        if drifted and pa.types.is_floating(column.type) and pc.any(pc.is_nan(column)).as_py():
-            raise ValueError(f"{source} has a NaN key in {name}")
-        if pa.types.is_string(column.type) and pc.any(pc.equal(column, "")).as_py():
-            raise ValueError(f"{source} has an empty key in {name}")
+        column = _portfolio_key(original, name, source, drifted, clocked=clocked)
         if column is not original:
             table = table.set_column(table.schema.get_field_index(name), name, column)
     # Assuming UTC on a naive timestamp retains its input unit. Align at the
@@ -347,6 +375,118 @@ def _portfolio_panel(table, source, drifted, fields=(), ids=()):
         )
     validate_unique_keys(table, [*ids, *_KEYS], source)
     return table
+
+
+def _checked_key(table, name):
+    # Preserve Decimal identifiers exactly, but keep the usual Arrow
+    # normalization of plain binary and large UTF-8 identifiers to string.
+    key = table[name]
+    if pa.types.is_decimal(key.type):
+        return key
+    return as_arrow(table.select([name]))[name]
+
+
+def _single_path(table, source):
+    path = {}
+    for name in _PATH_KEYS:
+        if name in table.column_names:
+            _require_columns(table, [name], source)
+            keys = pc.unique(_portfolio_key(table[name], name, source, True, clocked=True))
+            if len(keys) != 1:
+                raise ValueError(f"{source} must have a single {name}")
+            path[name] = keys[0].as_py()
+    return path
+
+
+def _raw_clocks(positions, returns, basis, name):
+    if basis != "drifted" or not isinstance(name, str) or not name.strip():
+        raise ValueError("return_available_at_col requires a nonblank name and drifted turnover")
+    for table, field in [(positions, "decision_at"), (returns, name)]:
+        _require_columns(table, [field], "Return availability")
+        dtype = table[field].type
+        if not pa.types.is_timestamp(dtype) or not dtype.tz:
+            raise ValueError(f"{field} must be a timezone-aware Arrow timestamp")
+    return returns[name]
+
+
+def _checked_panel(raw, source, fields):
+    # Project before as_arrow, which can round decimal IDs and cast an entire
+    # publication column named e.g. release_date before ranking or alignment.
+    _require_columns(raw, [*_KEYS, *fields], source)
+    values = as_arrow(raw.select(["trade_date", *fields]))
+    return values.add_column(1, "code", _checked_key(raw, "code"))
+
+
+def _clock_text(value):
+    if not value.is_valid:
+        return "null"
+    try:
+        return str(value)
+    except OverflowError:
+        # Arrow microseconds can represent instants outside Python's datetime range.
+        return f"{value.value} ({value.type})"
+
+
+def _checked_instants(values, rows, path, field, cutoffs=None):
+    def invalid(i, value):
+        suffix = "" if cutoffs is None else f", cutoff {cutoffs[i]}"
+        return ValueError(
+            f"Path {path or 'default'}, {rows['trade_date'][i]}, code {rows['code'][i]}: "
+            f"invalid {field} {value}{suffix}"
+        )
+
+    try:
+        times = values.cast(_DATE)
+    except pa.ArrowInvalid:
+        # Identify the offending source row only on a failed lossless cast.
+        for i, value in enumerate(values):
+            try:
+                value.cast(_DATE)
+            except pa.ArrowInvalid as exc:
+                raise invalid(
+                    i,
+                    f"{value.value} ({values.type}) cannot be converted to UTC microseconds losslessly",
+                ) from exc
+        raise
+    if cutoffs is None:
+        valid = pc.equal(pc.floor_temporal(times, unit="day"), rows["trade_date"])
+    else:
+        valid = pc.less(times, cutoffs)
+    bad = pc.index(pc.fill_null(valid, False), False).as_py()
+    if bad != -1:
+        raise invalid(bad, _clock_text(times[bad]))
+    return times
+
+
+class _ReturnClock(NamedTuple):
+    path: dict
+    name: str
+    releases: pa.ChunkedArray
+    cutoffs: pa.ChunkedArray
+
+    @classmethod
+    def from_panel(cls, panel, path, name, releases):
+        decisions = _checked_instants(panel["decision_at"], panel, path, "decision_at")
+        days = panel.select(["trade_date"]).append_column("decision_at", decisions)
+        daily = days.group_by("trade_date").aggregate([("decision_at", "min")])
+        return cls(path, name, releases, daily.sort_by("trade_date")["decision_at_min"])
+
+    def check(self, rows, held, windows, last):
+        active = rows.slice(0, last).filter(held[:last])
+        if not len(active):
+            return
+        index = pc.index_in(active["trade_date"], value_set=windows["trade_date"])
+        cutoffs = self.cutoffs.slice(1).take(index)
+        releases = self.releases.take(active["_return_row"])
+        times = _checked_instants(releases, active, self.path, self.name, cutoffs)
+        ends = windows["period_end"].take(index)
+        early = pc.index(pc.less(times, ends), True).as_py()
+        if early != -1:
+            raise ValueError(
+                f"Path {self.path or 'default'}, {active['trade_date'][early]}, code {active['code'][early]}: "
+                f"{self.name} {_clock_text(times[early])} precedes period_end {ends[early]}, "
+                f"cutoff {cutoffs[early]}"
+            )
 
 
 def _align_float_codes(left, right):
@@ -470,21 +610,66 @@ def portfolio_report(
     schedule: Optional[TableInput] = None,
     risk_table: Optional[TableInput] = None,
     turnover_basis: _TurnoverBasis = "snapshot",
+    return_available_at_col: Optional[str] = None,
 ) -> dict[str, pa.Table]:
     """Reconcile executed weight snapshots against security log returns and optional risks.
 
     Snapshot turnover compares successive targets. Drifted turnover carries each security
     through its realized return and accounts for fees paid out of cash. Supply complete
     returns known at each next decision and contiguous periods without a delayed start.
+    For drifted turnover, name a return publication column to check held returns
+    against the earliest decision_at in the next complete cross-section.
     """
     if turnover_basis not in ("snapshot", "drifted"):
         raise ValueError("turnover_basis must be 'snapshot' or 'drifted'")
+    clock = None
+    if return_available_at_col is None:
+        original = as_arrow(positions)
+        returns = original if returns is None else as_arrow(returns)
+    else:
+        raw = _as_table(positions)
+        outcomes = raw if returns is None else _as_table(returns)
+        releases = _raw_clocks(raw, outcomes, turnover_basis, return_available_at_col)
+        path = _single_path(raw, "Holdings")
+        if returns is not None:
+            for key, value in _single_path(outcomes, "Returns").items():
+                if key in path and path[key] != value:
+                    raise ValueError(f"Conflicting {key}: Holdings {path[key]}, Returns {value}")
+                path[key] = value
+        original = _checked_panel(raw, "Holdings", ["weight", "decision_at"])
+        fields = ["dx"] + [
+            k for k in ("label_start", "label_end_date") if k in outcomes.column_names
+        ]
+        returns = _checked_panel(outcomes, "Returns", fields)
+        returns = returns.append_column("_return_row", pa.array(np.arange(len(returns))))
+        clock = _ReturnClock.from_panel(original, path, return_available_at_col, releases)
+    return _portfolio_report(
+        original,
+        returns,
+        turnover_basis,
+        transaction_cost_bps,
+        clock,
+        schedule=schedule,
+        risk_table=risk_table,
+    )
+
+
+def _portfolio_report(
+    original,
+    returns,
+    turnover_basis,
+    transaction_cost_bps,
+    clock,
+    *,
+    schedule=None,
+    risk_table=None,
+):
     drifted = turnover_basis == "drifted"
-    original = as_arrow(positions)
-    returns = original if returns is None else as_arrow(returns)
     fields = ["dx"] + [k for k in ("label_start", "label_end_date") if k in returns.column_names]
-    positions = _portfolio_panel(original, "Holdings", drifted, ["weight"])
-    returns = _portfolio_panel(returns, "Returns", drifted, fields)
+    positions = _portfolio_panel(
+        original, "Holdings", drifted, ["weight"], clocked=clock is not None
+    )
+    returns = _portfolio_panel(returns, "Returns", drifted, fields, clocked=clock is not None)
     positions, returns = _align_float_codes(positions, returns)
     if drifted and schedule is not None:
         schedule = as_arrow(schedule)
@@ -492,10 +677,19 @@ def portfolio_report(
         if "period_start" in schedule.column_names:
             raise ValueError("Drifted turnover does not support a delayed period_start")
     if "label_start" in fields:
-        returns = with_column(returns, "label_start", _time(returns, "label_start"))
+        start = _time(returns, "label_start")
+        if clock is None:
+            returns = with_column(returns, "label_start", start)
+        else:
+            # with_column would normalize the already aligned security keys again.
+            returns = returns.set_column(
+                returns.schema.get_field_index("label_start"), "label_start", start
+            )
     # Arrow joins cannot carry an inferred null column on a fully cash path.
     null_dx = pa.types.is_null(returns["dx"].type)
     selected = fields[1:] if null_dx else fields
+    if clock is not None:
+        selected = [*selected, "_return_row"]
     holdings = positions.select(_KEYS + ["weight"])
     if not drifted and pa.types.is_floating(positions["code"].type):
         # Preserve the caller's snapshot code (including the zero sign) through sorting.
@@ -548,6 +742,9 @@ def portfolio_report(
     gross = np.add.reduceat(contributions, offsets)
     if drifted:
         _check_drift_windows(windows, rows, held if risk_table is None else None)
+        if clock is not None:
+            clock.check(rows, held, windows, offsets[-1])
+            rows = rows.drop(["_return_row"])
         turnover = _drifted_turnover(
             rows, offsets, weights, log_returns, gross, transaction_cost_bps
         )
@@ -569,7 +766,12 @@ def portfolio_report(
         )
     if risk_table is None:
         return result
-    risks = _portfolio_panel(as_arrow(risk_table), "Risks", drifted)
+    if clock is None:
+        risks = as_arrow(risk_table)
+    else:
+        raw = _as_table(risk_table)
+        risks = _checked_panel(raw, "Risks", [c for c in raw.column_names if c not in _KEYS])
+    risks = _portfolio_panel(risks, "Risks", drifted, clocked=clock is not None)
     rows, risks = _align_float_codes(rows, risks)
     factors = [c for c in risks.column_names if c not in _KEYS]
     if not factors or set(factors) & {"fees", "idiosyncratic"}:
@@ -577,6 +779,12 @@ def portfolio_report(
     if not np.isfinite(values).all():
         raise ValueError("Risk estimation requires returns on the complete regression universe")
     risks = rows.select(_KEYS).join(risks, keys=_KEYS, join_type="inner")
+    decimal_codes = clock is not None and pa.types.is_decimal(rows["code"].type)
+    if decimal_codes:
+        # risk_analysis normalizes Decimal columns to float64. Use exact text
+        # after matching on Decimal and restore the original keys on output.
+        rows = rows.set_column(1, "code", rows["code"].cast(pa.string()))
+        risks = risks.set_column(1, "code", risks["code"].cast(pa.string()))
     if not np.isfinite(to_numpy(risks, factors, dtype=float)).all():
         raise ValueError("Risk exposures must be finite")
     security, exposures, coefficients = risk_analysis(
@@ -591,7 +799,7 @@ def portfolio_report(
     total = to_numpy(attribution, ["idiosyncratic"] + factors + ["fees"]).sum(axis=1)
     if not np.allclose(total, column_values(performance, "net_return"), rtol=1e-9, atol=1e-12):
         raise ValueError("Attribution does not reconcile to net returns")
-    if pa.types.is_floating(rows["code"].type):
+    if decimal_codes or pa.types.is_floating(rows["code"].type):
         security = security.set_column(1, "code", result["positions"]["code"])
     result.update(
         security=security, exposures=exposures, factor_returns=coefficients, attribution=attribution
@@ -605,20 +813,35 @@ def replay_predictions(
     top_n: int,
     transaction_cost_bps: float = 0.0,
     turnover_basis: _TurnoverBasis = "snapshot",
+    return_available_at_col: Optional[str] = None,
 ) -> dict[str, pa.Table]:
     """Rank before observing returns and replay each trial/path across fold boundaries.
 
     Use turnover_basis="drifted" to rebalance from the prior realized holdings.
+    With return_available_at_col, every prediction contributes to its day's
+    decision cutoff, even when its score cannot enter the portfolio.
     """
     top_n = _count(top_n, "top_n")
-    table = as_arrow(predictions)
-    ids = [name for name in ("trial_id", "path_id") if name in table.column_names]
+    table = as_arrow(predictions) if return_available_at_col is None else _as_table(predictions)
+    ids = [name for name in _PATH_KEYS if name in table.column_names]
     drifted = turnover_basis == "drifted"
     fields = ["prediction", "dx", "label_end_date"]
     if "label_start" in table.column_names:
         fields.append("label_start")
+    if return_available_at_col is not None:
+        releases = _raw_clocks(table, table, turnover_basis, return_available_at_col)
+        _require_columns(table, ids, "Predictions")
+        fields.append("decision_at")
+        raw = table
+        table = _checked_panel(raw, "Predictions", fields)
+        for key in ids:
+            table = table.append_column(key, _checked_key(raw, key))
+        table = table.append_column("_return_row", pa.array(np.arange(len(table))))
+        fields.append("_return_row")
     # Snapshot ranking retains the original values, including the first path ID's zero sign.
-    checked = _portfolio_panel(table, "Predictions", drifted, fields, ids)
+    checked = _portfolio_panel(
+        table, "Predictions", drifted, fields, ids, clocked=return_available_at_col is not None
+    )
     if drifted:
         key_schema = table.schema
         table = checked.select(ids + _KEYS + fields)
@@ -633,6 +856,10 @@ def replay_predictions(
     pieces = {"performance": [], "positions": []}
     for indices in np.split(np.arange(table.num_rows), np.flatnonzero(breaks) + 1):
         path = table.slice(int(indices[0]), len(indices))
+        clock = None
+        if return_available_at_col is not None:
+            keys = {key: path[key][0].as_py() for key in ids}
+            clock = _ReturnClock.from_panel(path, keys, return_available_at_col, releases)
         dates = pc.unique(path["trade_date"])
         candidates = path.filter(pc.is_finite(path["prediction"]))
         _, eligible = np.unique(column_values(candidates, "trade_date"), return_counts=True)
@@ -643,9 +870,14 @@ def replay_predictions(
         holdings = candidates.filter(pa.array(selected)).append_column(
             "weight", pa.repeat(1.0 / top_n, len(eligible) * top_n)
         )
-        report = portfolio_report(
-            holdings, transaction_cost_bps=transaction_cost_bps, turnover_basis=turnover_basis
-        )
+        if clock is None:
+            report = portfolio_report(
+                holdings, transaction_cost_bps=transaction_cost_bps, turnover_basis=turnover_basis
+            )
+        else:
+            report = _portfolio_report(
+                holdings, holdings, turnover_basis, transaction_cost_bps, clock
+            )
         for name, rows in report.items():
             for key in ids:
                 rows = rows.append_column(key, pa.repeat(path[key][0], rows.num_rows))

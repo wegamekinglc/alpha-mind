@@ -18,7 +18,61 @@ selected_by_percent = percent_build(er, percent=0.1).flatten()
 weights_by_percent = selected_by_percent / selected_by_percent.sum()
 ```
 
-These functions return NumPy arrays of 0/1 indicators with the shape of `er`. Normalize the selected indicators to produce weights. With `groups`, selection runs independently within each group. For finite signals, a false entry in `masks` sends that asset to the end of the ranking. To keep those assets out of the portfolio, ensure the selection count fits the eligible assets in each group. Percentage portfolios use `int(percent * n)` for each selection, which may be zero for small samples.
+Both builders return NumPy arrays of 0/1 indicators in the shape and row
+order of `er`. Normalize a nonempty selection to get weights. By default
+(`strict_eligibility=False`), the builders assign negative infinity to
+rows where `masks` is false, so supply floating-point scores when using
+`masks`. Such rows can still be selected if the quota exceeds the number
+of eligible rows.
+
+### Strict eligibility
+
+Set `strict_eligibility=True` to enforce eligibility before ranking.
+Pass one date at a time, or include the date in each group label.
+
+- Supply a real numeric NumPy vector `(N,)` or matrix `(N, S)`. Each signal
+  column gets its own selection, even for a single row. Ties in descending
+  score order go to the earlier input row.
+- A nonfinite score or a `True` entry in a NumPy masked array's `er.mask`
+  excludes **that score**. The same row can still win in another column.
+- Optional `groups` and `masks` each have shape `(N,)` and require a value
+  for every row. Use scalar group labels. The boolean trading mask
+  `masks` applies to **all columns**. Here `True` permits selection and
+  `False` excludes the row. By default all rows share one group and pass
+  the trading mask.
+- Supply a positive integer `use_rank` or a finite `percent` in `[0, 1]`.
+  The same setting applies to every group. The percentage quota is
+  `floor(percent * group_size)` **before filtering**. A zero quota produces
+  all zeros. Skip normalization in that case.
+
+```python
+scores = np.array([4.0, 3.0, 2.0, 1.0])
+options = dict(
+    groups=np.array([1, 1, 2, 2]),
+    masks=np.array([True, False, True, True]),
+    strict_eligibility=True,
+)
+assert percent_build(scores, 0.5, **options).tolist() == [1, 0, 1, 0]
+assert rank_build(scores, 1, **options).tolist() == [1, 0, 1, 0]
+```
+
+Here `rank_build(scores, 2, **options)` raises `ValueError` with
+`group 1, column 0 requires 2, eligible 1`. Column numbers start at zero.
+
+A missing score also leaves the quota unchanged. In the next example
+each column needs one of the three original rows. The last row cannot
+trade, and each of the first two rows has only one usable score.
+
+```python
+missing = [[True, False], [False, True], [False, False]]
+signals = np.ma.array([[9, 2], [1, 9], [3, 4]], mask=missing)
+tradable = np.array([True, True, False])
+chosen = percent_build(signals, 0.5, masks=tradable, strict_eligibility=True)
+assert chosen.tolist() == [[0, 1], [1, 0], [0, 0]]
+```
+
+For one selection across all industries with a benchmark budget, use
+[strict ranked analysis](factor-analysis.md#strict-ranked-selection).
 
 ## Long-short portfolios
 
